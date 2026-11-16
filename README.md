@@ -136,6 +136,30 @@ excluded outright rather than half-genericized.
    tree exists (constitutions, API contracts, data models, feature inventory); none of that product
    content ships in this kit, since it's inherently yours to write.
 
+## Hook event telemetry (`HARNESS_TELEMETRY`)
+
+`.github/hooks/logger.json` registers `.github/hooks/log_hook.py` for session start/end, user
+prompts, agent stops, sub-agent start/stop, and tool lifecycle events (`preToolUse`, `postToolUse`,
+`postToolUseFailure`). It only appends to `logs/copilot-hooks.jsonl` when `.env` at the repo root contains
+`HARNESS_TELEMETRY=1` (copy `.env.example`); `0` or a missing flag disables logging. The flag is read
+on every event, so no restart is needed.
+
+`python3 .github/hooks/telemetry_summary.py` (or `@telemetry`) prints one card per user-story
+session: GitHub user, story, session start/end (IST), overall execution, unique sub-agent count and
+execution breakdown, estimated manual review time, retries, errors, and prompt count/history.
+Sessions are associated with ticket keys found in prompts; multiple sessions for the same story
+remain separate cards. Overall execution excludes idle time after the last recorded activity.
+Retries count repeated failed tool calls with the same tool and arguments in the same agent/session
+scope; errors count recorded tool-failure events. Historical sessions without tool-event capture
+show these metrics as **Not captured**.
+
+The onboarding UI under **Telemetry** (`/telemetry`) uses the same summary script and refreshes
+every 30 seconds. It includes prompt-history popups, user/story/stage filters, and an overall
+summary of unique stories. PR creation is verified through `gh` in the repositories configured in
+`config/repos.json`; failed verification is shown as **Unavailable**. Agent activity determines
+the inferred stage, with verified PR creation taking precedence. A session ending does not itself
+mean that the story is complete.
+
 ## Contributing
 
 See `CONTRIBUTING.md` for how to propose changes to the shared harness while keeping it portal-agnostic.

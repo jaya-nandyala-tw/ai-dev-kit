@@ -36,6 +36,17 @@ Open http://localhost:3000.
   output, with an inline input box for any prompt they emit.
 - **Jira integration** (only shown if your stack uses Jira) — board ID, project key, base URL, and
   API token for `atlassian_client/`.
+- **Telemetry** — one card per user-story agent session (user, story, IST start/end, overall
+  execution, sub-agent breakdown, manual review time), computed by
+  `.github/hooks/telemetry_summary.py` from `logs/copilot-hooks.jsonl` and refreshed every 30s.
+  Shows whether `HARNESS_TELEMETRY` is enabled in the repo-root `.env`.
+  The overall summary counts unique story keys across sessions; **Completed** counts keys found
+  in PR titles or source branches (open, closed, or merged) via `gh` in `config/repos.json` repositories.
+  Configure `github.org` or supply GitHub remotes in the local `codebase/` checkouts. Verification
+  failures display **Unavailable**, not zero. The story filter narrows cards without changing totals.
+  The stage filter uses the latest recognized agent lifecycle event in each session: intake,
+  Plan/plan-story, implement, or verify/review agents. A verified PR overrides the inferred stage;
+  sessions without recognized activity show **Unknown**. Session-ended status remains separate.
 - **Recommended Resources** — flags agents/skills/instructions/scripts that don't apply
   to your stack (e.g. `atlassian_client/` if you don't use Jira, `lambdas.instructions.md` if you have
   no workers) and lets you remove them via `git rm` (reversible pre-commit via `git status`/

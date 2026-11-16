@@ -12,6 +12,7 @@ import type {
   RunEvent,
   SpecFilePreview,
   StepStatusEntry,
+  TelemetrySummary,
 } from "@/types";
 
 export async function fetchStatus(): Promise<{
@@ -25,6 +26,11 @@ export async function fetchStatus(): Promise<{
 
 export async function fetchRecommendations(): Promise<{ items: RecommendationItem[] }> {
   const res = await fetch("/api/recommendations", { cache: "no-store" });
+  return res.json();
+}
+
+export async function fetchTelemetry(): Promise<TelemetrySummary & { error?: string }> {
+  const res = await fetch("/api/telemetry", { cache: "no-store" });
   return res.json();
 }
 

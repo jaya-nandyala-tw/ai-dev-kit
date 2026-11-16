@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py sessionStart",
+        "powershell": "python .github/hooks/log_hook.py sessionStart"
+      }
+    ],
+    "sessionEnd": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py sessionEnd",
+        "powershell": "python .github/hooks/log_hook.py sessionEnd"
+      }
+    ],
+    "userPromptSubmitted": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py userPromptSubmitted",
+        "powershell": "python .github/hooks/log_hook.py userPromptSubmitted"
+      }
+    ],
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py preToolUse",
+        "powershell": "python .github/hooks/log_hook.py preToolUse"
+      }
+    ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py postToolUse",
+        "powershell": "python .github/hooks/log_hook.py postToolUse"
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py postToolUseFailure",
+        "powershell": "python .github/hooks/log_hook.py postToolUseFailure"
+      }
+    ],
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py agentStop",
+        "powershell": "python .github/hooks/log_hook.py agentStop"
+      }
+    ],
+    "subagentStart": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py subagentStart",
+        "powershell": "python .github/hooks/log_hook.py subagentStart"
+      }
+    ],
+    "subagentStop": [
+      {
+        "type": "command",
+        "bash": "python3 .github/hooks/log_hook.py subagentStop",
+        "powershell": "python .github/hooks/log_hook.py subagentStop"
+      }
+    ]
+  }
+}

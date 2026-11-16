@@ -159,3 +159,46 @@ export type SpecFilePreview = {
   title: string;
   diff: DiffResult;
 };
+
+export type TelemetrySubagent = {
+  agent_name: string;
+  runs: number;
+  duration_mins: number;
+  duration_ms: number;
+};
+
+export type TelemetryStage = "intake" | "planning" | "implementation" | "review" | "pr" | "unknown";
+
+export type TelemetryCard = {
+  stage: TelemetryStage;
+  session_id: string;
+  user_id: string;
+  story_key: string;
+  story_keys: string[];
+  story_prompt: string;
+  prompt_count: number;
+  prompt_history: { timestamp_ist: string; prompt: string }[];
+  status: "completed" | "in-progress";
+  session_start_ist: string;
+  session_end_ist: string;
+  session_duration_mins: number;
+  session_duration_ms: number;
+  subagent_count: number;
+  subagent_breakdown: TelemetrySubagent[];
+  manual_review_mins: number;
+  manual_review_ms: number;
+  retry_count: number | null;
+  error_count: number | null;
+};
+
+export type TelemetrySummary = {
+  story_count: number;
+  completed_story_count: number | null;
+  completed_story_keys: string[];
+  pr_check_error: string | null;
+  enabled: boolean;
+  flag_value: string | null;
+  log_exists: boolean;
+  generated_at_ist: string;
+  cards: TelemetryCard[];
+};

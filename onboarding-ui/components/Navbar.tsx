@@ -13,6 +13,7 @@ const LINKS: { href: string; label: string; isActive: (pathname: string) => bool
     isActive: (p) => p.startsWith("/steps") || p.startsWith("/recommendations"),
   },
   { href: "/context", label: "Context", isActive: (p) => p.startsWith("/context") },
+  { href: "/telemetry", label: "Telemetry", isActive: (p) => p.startsWith("/telemetry") },
 ];
 
 // Sticky, every page (mounted once in layout.tsx below the local-only warning banner). "Setup"
