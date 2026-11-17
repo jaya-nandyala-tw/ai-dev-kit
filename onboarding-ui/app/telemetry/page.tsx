@@ -6,6 +6,8 @@ import { fetchTelemetry } from "@/lib/apiClient";
 import type { TelemetryCard, TelemetryOtel, TelemetryStage, TelemetrySummary } from "@/types";
 
 const REFRESH_MS = 30_000;
+const PAGE_SIZES = [2, 3, 5, 10];
+const DEFAULT_PAGE_SIZE = 2;
 
 function formatSessionDate(value: string): string {
   return value.replace(/^(\d{4})-(\d{2})-(\d{2})/, (_, year: string, month: string, day: string) =>
@@ -49,6 +51,8 @@ export default function TelemetryPage() {
   const [storyFilter, setStoryFilter] = useState("");
   const [userFilter, setUserFilter] = useState("");
   const [stageFilter, setStageFilter] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   useEffect(() => {
     let cancelled = false;
@@ -84,6 +88,19 @@ export default function TelemetryPage() {
     (!userFilter || card.user_id === userFilter) &&
     (!stageFilter || card.stage === stageFilter),
   ) ?? [];
+  const pageCount = Math.max(1, Math.ceil(filteredCards.length / pageSize));
+  const currentPage = Math.min(page, pageCount);
+  const pagedCards = filteredCards.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const pagination = (
+    <Pagination
+      page={currentPage}
+      pageCount={pageCount}
+      pageSize={pageSize}
+      total={filteredCards.length}
+      onPage={setPage}
+      onPageSize={(size) => { setPageSize(size); setPage(1); }}
+    />
+  );
 
   return (
     <div className="max-w-7xl mx-auto space-y-8 anim-fade-in-up">
@@ -109,21 +126,21 @@ export default function TelemetryPage() {
             </dl>
             <label className="block text-sm space-y-1">
               <span className="block text-[var(--muted)]">Filter by user ID</span>
-              <select className="field-input w-full" value={userFilter} onChange={(event) => setUserFilter(event.target.value)}>
+              <select className="field-input w-full" value={userFilter} onChange={(event) => { setUserFilter(event.target.value); setPage(1); }}>
                 <option value="">All users</option>
                 {userIds.map((userId) => <option key={userId} value={userId}>{userId}</option>)}
               </select>
             </label>
             <label className="block text-sm space-y-1">
               <span className="block text-[var(--muted)]">Filter by user story</span>
-              <select className="field-input w-full" value={storyFilter} onChange={(event) => setStoryFilter(event.target.value)}>
+              <select className="field-input w-full" value={storyFilter} onChange={(event) => { setStoryFilter(event.target.value); setPage(1); }}>
                 <option value="">All stories</option>
                 {storyKeys.map((key) => <option key={key} value={key}>{key}</option>)}
               </select>
             </label>
             <label className="block text-sm space-y-1">
               <span className="block text-[var(--muted)]">Filter by story stage</span>
-              <select className="field-input w-full" value={stageFilter} onChange={(event) => setStageFilter(event.target.value)}>
+              <select className="field-input w-full" value={stageFilter} onChange={(event) => { setStageFilter(event.target.value); setPage(1); }}>
                 <option value="">All stages</option>
                 {Object.entries(STAGE_LABELS).map(([stage, label]) => (
                   <option key={stage} value={stage}>{label}</option>
@@ -156,14 +173,57 @@ export default function TelemetryPage() {
           {filteredCards.length === 0 && (
             <p className="panel-flat p-5 text-sm text-[var(--muted)]">No sessions match the selected filters.</p>
           )}
-          {filteredCards.map((card) => (
+          {filteredCards.length > 0 && pagination}
+          {pagedCards.map((card) => (
             <StoryCard key={card.session_id} card={card} />
           ))}
+          {filteredCards.length > 0 && pagination}
         </div>
       )}
       </div>
       </div>
     </div>
+  );
+}
+
+function Pagination({
+  page,
+  pageCount,
+  pageSize,
+  total,
+  onPage,
+  onPageSize,
+}: {
+  page: number;
+  pageCount: number;
+  pageSize: number;
+  total: number;
+  onPage: (page: number) => void;
+  onPageSize: (size: number) => void;
+}) {
+  const first = (page - 1) * pageSize + 1;
+  const last = Math.min(page * pageSize, total);
+  return (
+    <nav aria-label="Telemetry pagination" className="panel-flat flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm">
+      <span className="text-[var(--muted)]">
+        Showing {first}–{last} of {total} sessions
+      </span>
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="flex items-center gap-2 text-[var(--muted)]">
+          Per page
+          <select className="field-input" value={pageSize} onChange={(event) => onPageSize(Number(event.target.value))}>
+            {PAGE_SIZES.map((size) => <option key={size} value={size}>{size}</option>)}
+          </select>
+        </label>
+        <button type="button" className="btn btn-secondary" disabled={page <= 1} onClick={() => onPage(page - 1)} aria-label="Previous page">
+          ←
+        </button>
+        <span className="mono text-xs" aria-live="polite">Page {page} of {pageCount}</span>
+        <button type="button" className="btn btn-secondary" disabled={page >= pageCount} onClick={() => onPage(page + 1)} aria-label="Next page">
+          →
+        </button>
+      </div>
+    </nav>
   );
 }
 
