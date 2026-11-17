@@ -42,7 +42,7 @@ function formatDuration(milliseconds: number): string {
 }
 
 // Not a wizard step — like /context, telemetry is ongoing, so it lives as its own page. Cards are
-// re-derived from logs/copilot-hooks.jsonl on every poll, so new story sessions appear automatically.
+// re-derived from logs/active and logs/completed on every poll, so new story sessions appear automatically.
 export default function TelemetryPage() {
   const [summary, setSummary] = useState<TelemetrySummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -92,7 +92,7 @@ export default function TelemetryPage() {
         <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-3 max-w-2xl">User story sessions.</h1>
         <p className="text-base text-[var(--muted)] max-w-2xl">
           One card per agent session that worked on a user story, computed from{" "}
-          <code className="mono text-xs">logs/copilot-hooks.jsonl</code>. Refreshes every {REFRESH_MS / 1000}s.
+          <code className="mono text-xs">logs/active</code> and <code className="mono text-xs">logs/completed</code>. Refreshes every {REFRESH_MS / 1000}s.
         </p>
       </div>
 

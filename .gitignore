@@ -46,7 +46,6 @@ logs/active/
 logs/completed/
 logs/otel-spool/
 logs/.*
-logs/*.migrated
 logs/*.jsonl
 logs/*.json
 

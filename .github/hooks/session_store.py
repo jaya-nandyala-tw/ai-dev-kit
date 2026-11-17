@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import time
 from pathlib import Path
 
 try:
@@ -26,7 +27,6 @@ UNASSIGNED = "_unassigned"
 HOOKS_FILE, OTEL_FILE = "hooks.jsonl", "otel.jsonl"
 SPOOL_DIR = "otel-spool"
 LEGACY_OTEL = "copilot-otel.jsonl"
-LEGACY_HOOKS = "copilot-hooks.jsonl"
 
 
 def safe_name(session_id: str) -> str:
@@ -101,13 +101,15 @@ def reopen_if_completed(logs: Path, root: str) -> None:
     completed.rename(active)
 
 
-def append_event(logs: Path, entry: dict) -> str:
-  """Append one hook event to its root session's active log; returns the root session id."""
+def append_event(logs: Path, entry: dict) -> str | None:
+  """Append one hook event to its root session's active log; returns the root session id.
+  Events that cannot be tied to a session are not logged (returns None)."""
   links = load_lineage(logs)
   record_links(logs, links, event_links(entry))
-  root = resolve_root(links, entry.get("session_id"), entry.get("agent_id")) or UNASSIGNED
-  if root != UNASSIGNED:
-    reopen_if_completed(logs, root)
+  root = resolve_root(links, entry.get("session_id"), entry.get("agent_id"))
+  if not root:
+    return None
+  reopen_if_completed(logs, root)
   target = session_dir(logs, root) / HOOKS_FILE
   with target.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(entry) + "\n")
@@ -147,6 +149,18 @@ def _spool_files(logs: Path) -> list[Path]:
   files = sorted((logs / SPOOL_DIR).glob("*.jsonl")) if (logs / SPOOL_DIR).is_dir() else []
   legacy = logs / LEGACY_OTEL
   return ([legacy] if legacy.exists() else []) + files
+
+
+SPOOL_RETENTION_SECONDS = 3600
+
+
+def _spool_expired(path: Path, offset: int) -> bool:
+  """A raw spool file is a duplicate once split; delete it when fully consumed and idle, since a live
+  CLI process may still be appending to it."""
+  if path.parent.name != SPOOL_DIR:
+    return False
+  stat = path.stat()
+  return stat.st_size == offset and time.time() - stat.st_mtime > SPOOL_RETENTION_SECONDS
 
 
 def sync_otel(logs: Path) -> int:
@@ -190,6 +204,9 @@ def sync_otel(logs: Path) -> int:
           out.write("\n".join(lines) + "\n")
         routed += len(lines)
       offsets[key] = start + end
+      if _spool_expired(path, offsets[key]):
+        path.unlink(missing_ok=True)
+        offsets.pop(key, None)
     offsets_path.write_text(json.dumps(offsets), encoding="utf-8")
   return routed
 
@@ -208,47 +225,13 @@ def session_state(logs: Path, root: str) -> str | None:
   return COMPLETED if (logs / COMPLETED / name).exists() else None
 
 
-def migrate_legacy(logs: Path) -> dict[str, int]:
-  """One-off: split the old single logs/copilot-hooks.jsonl into per-session logs."""
-  legacy = logs / LEGACY_HOOKS
-  if not legacy.exists():
-    return {"events": 0, "sessions": 0}
-  entries = []
-  for line in legacy.read_text(encoding="utf-8").splitlines():
-    try:
-      item = json.loads(line)
-    except json.JSONDecodeError:
-      continue
-    if isinstance(item, dict):
-      entries.append(item)
-  links = load_lineage(logs)
-  record_links(logs, links, [pair for e in entries for pair in event_links(e)])
-  last_root_event: dict[str, str] = {}
-  for entry in entries:
-    root = resolve_root(links, entry.get("session_id"), entry.get("agent_id")) or UNASSIGNED
-    if root != UNASSIGNED:
-      reopen_if_completed(logs, root)
-    with (session_dir(logs, root) / HOOKS_FILE).open("a", encoding="utf-8") as handle:
-      handle.write(json.dumps(entry) + "\n")
-    if root != UNASSIGNED and entry.get("session_id") == root:
-      last_root_event[root] = entry.get("event")
-  sync_otel(logs)
-  for root, last in last_root_event.items():
-    if last == "sessionEnd":
-      complete_session(logs, root)
-  legacy.rename(legacy.with_suffix(".jsonl.migrated"))
-  return {"events": len(entries), "sessions": len(last_root_event)}
-
-
 if __name__ == "__main__":
   import sys
 
   logs_dir = Path(__file__).resolve().parents[2] / "logs"
   command = sys.argv[1] if len(sys.argv) > 1 else ""
-  if command == "migrate":
-    print(json.dumps(migrate_legacy(logs_dir)))
-  elif command == "sync":
+  if command == "sync":
     print(json.dumps({"spans": sync_otel(logs_dir)}))
   else:
-    print("usage: session_store.py migrate|sync")
+    print("usage: session_store.py sync")
     sys.exit(2)

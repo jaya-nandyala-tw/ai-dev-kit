@@ -30,15 +30,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import session_store  # noqa: E402
 from log_hook import (  # noqa: E402
-    ENV_PATH, LOG_PATH, TELEMETRY_FLAG, read_env_value, resolve_github_user, telemetry_enabled,
+    ENV_PATH, LOGS_DIR, TELEMETRY_FLAG, read_env_value, resolve_github_user, telemetry_enabled,
 )
 
 # Waiting longer than this for the user means they walked away: the wait is not counted as manual
 # review and an unfinished session is shown as idle instead of in progress.
 IDLE_TIMEOUT_MS = 30 * 60 * 1000
-OTEL_FILE_NAME = "copilot-otel.jsonl"
-OTEL_PATH = LOG_PATH.parent / OTEL_FILE_NAME
-SESSION_METRICS_PATH = LOG_PATH.parent / "session-metrics.json"
+SESSION_METRICS_PATH = LOGS_DIR / "session-metrics.json"
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 STORY_KEY_RE = re.compile(r"\b([A-Za-z]{2,10}[0-9]*-\d+)\b")
 # Hyphenated tokens that look like ticket keys but aren't.
@@ -532,15 +530,14 @@ def descendants_by_root(parents: dict[str, str]) -> dict[str, set[str]]:
     return result
 
 
-def build_summary(log_path: Path = LOG_PATH, env_path: Path = ENV_PATH, gh_user=resolve_github_user,
+def build_summary(logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH, gh_user=resolve_github_user,
                   verify_prs: bool = False, otel_path: Path | None = None, now_ms: int | None = None) -> dict:
-    logs_dir = log_path.parent
     if otel_path:
         otel = load_otel_sessions(otel_path)
     else:
         session_store.sync_otel(logs_dir)
         otel = load_otel_sessions(*session_store.session_files(logs_dir, session_store.OTEL_FILE))
-    rows = load_rows(log_path, *session_store.session_files(logs_dir, session_store.HOOKS_FILE))
+    rows = load_rows(*session_store.session_files(logs_dir, session_store.HOOKS_FILE))
     subagent_ids = {
         r["agent_id"] for r in rows
         if r.get("event") in ("subagentStart", "subagentStop") and r.get("agent_id")
@@ -580,8 +577,7 @@ def build_summary(log_path: Path = LOG_PATH, env_path: Path = ENV_PATH, gh_user=
         "enabled": telemetry_enabled(env_path),
         "flag_value": flag,
         "env_path": str(env_path),
-        "log_path": str(log_path),
-        "log_exists": log_path.exists(),
+        "logs_dir": str(logs_dir),
         "generated_at_ist": to_ist(int(datetime.now(timezone.utc).timestamp() * 1000)),
         "cards": cards,
         "story_count": len(story_keys),
@@ -637,13 +633,13 @@ def write_collective(summary: dict, out_path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text cards")
-    parser.add_argument("--log", type=Path, default=LOG_PATH)
+    parser.add_argument("--logs-dir", type=Path, default=LOGS_DIR)
     parser.add_argument("--env", type=Path, default=ENV_PATH)
     parser.add_argument("--verify-prs", action="store_true", help="verify story PRs via gh in configured repositories")
-    parser.add_argument("--otel", type=Path, default=None, help=f"OTEL file-exporter output (default: <log dir>/{OTEL_FILE_NAME})")
+    parser.add_argument("--otel", type=Path, default=None, help="read spans from this single OTEL export file instead of the per-session otel.jsonl files")
     parser.add_argument("--out", type=Path, default=None, help="also write the collective per-session JSON here")
     args = parser.parse_args()
-    summary = build_summary(args.log, args.env, verify_prs=args.verify_prs, otel_path=args.otel)
+    summary = build_summary(args.logs_dir, args.env, verify_prs=args.verify_prs, otel_path=args.otel)
     if args.out:
         write_collective(summary, args.out)
     print(json.dumps(summary, indent=2) if args.json else render_text(summary))

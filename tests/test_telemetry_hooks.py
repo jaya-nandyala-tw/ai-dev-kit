@@ -31,6 +31,11 @@ def row(event, offset_secs, session_id=MAIN, **extra):
     return {"event": event, "session_id": session_id, "raw_payload": payload, **extra}
 
 
+def write_logs(logs_dir, rows):
+    for r in rows:
+        session_store.append_event(logs_dir, r)
+
+
 class TelemetryFlagTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -59,17 +64,17 @@ class TelemetryFlagTests(unittest.TestCase):
 
     def _run_hook(self, flag, event="userPromptSubmitted"):
         self.env.write_text(f"HARNESS_TELEMETRY={flag}\n")
-        log_path = Path(self.tmp.name) / "logs" / "copilot-hooks.jsonl"
+        logs_dir = Path(self.tmp.name) / "logs"
         stdin = json.dumps({"sessionId": "s1", "prompt": "hi"})
         with patch.object(log_hook, "ENV_PATH", self.env), \
-                patch.object(log_hook, "LOG_PATH", log_path), \
+                patch.object(log_hook, "LOGS_DIR", logs_dir), \
                 patch.object(log_hook, "resolve_github_user", return_value="octocat"), \
                 patch.object(sys, "argv", ["log_hook.py", event]), \
                 patch("sys.stdin.read", return_value=stdin):
             with self.assertRaises(SystemExit) as exit_ctx:
                 log_hook.main()
         self.assertEqual(exit_ctx.exception.code, 0)
-        return log_path.parent / "active" / "s1" / "hooks.jsonl"
+        return logs_dir / "active" / "s1" / "hooks.jsonl"
 
     def test_disabled_flag_writes_nothing(self):
         self.assertFalse(self._run_hook("0").exists())
@@ -90,7 +95,7 @@ class TelemetryFlagTests(unittest.TestCase):
 class TelemetrySummaryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.log = Path(self.tmp.name) / "copilot-hooks.jsonl"
+        self.log = Path(self.tmp.name) / "logs"
         self.env = Path(self.tmp.name) / ".env"
         self.env.write_text("HARNESS_TELEMETRY=1\n")
 
@@ -98,7 +103,7 @@ class TelemetrySummaryTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def summarise(self, rows, gh_user=lambda: "gh-fallback", now_ms=None):
-        self.log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot-json\n")
+        write_logs(self.log, rows)
         return telemetry_summary.build_summary(self.log, self.env, gh_user, now_ms=now_ms or T0 + 836_000)
 
     def story_session(self, end=False):
@@ -364,11 +369,11 @@ class TelemetrySummaryTests(unittest.TestCase):
         self.assertIn("Could not verify story PRs", error)
 
     def test_otel_spans_merge_into_session_card_and_collective_json(self):
-        log = Path(self.tmp.name) / "hooks.jsonl"
-        log.write_text("\n".join(json.dumps(r) for r in [
+        log = Path(self.tmp.name) / "logs"
+        write_logs(log, [
             row("sessionStart", 0, payload={"initialPrompt": "work on PROJ-5"}),
             row("sessionEnd", 60),
-        ]), encoding="utf-8")
+        ])
         spans = [
             {"type": "span", "name": "chat m", "startTime": [10, 0], "endTime": [12, 0], "status": {"code": 0},
              "attributes": {"gen_ai.operation.name": "chat", "gen_ai.conversation.id": MAIN,
@@ -380,7 +385,7 @@ class TelemetrySummaryTests(unittest.TestCase):
                             "gen_ai.tool.name": "bash"}},
             {"type": "metric", "name": "ignored"},
         ]
-        otel = Path(self.tmp.name) / "copilot-otel.jsonl"
+        otel = log / "copilot-otel.jsonl"
         otel.write_text("\n".join(json.dumps(x) for x in spans), encoding="utf-8")
         env = Path(self.tmp.name) / ".env"
         env.write_text("HARNESS_TELEMETRY=1\n")
@@ -393,7 +398,7 @@ class TelemetrySummaryTests(unittest.TestCase):
         self.assertEqual(json.loads(out.read_text())["sessions"][MAIN]["otel"]["total_tokens"], 120)
 
     def test_subagent_events_logged_under_throwaway_session_do_not_create_second_card(self):
-        log = Path(self.tmp.name) / "hooks.jsonl"
+        log = Path(self.tmp.name) / "logs"
         rows = [
             row("sessionStart", 0, payload={"initialPrompt": "implement PROJ-5"}),
             row("preToolUse", 1, session_id="mid", agent_id="mid", payload={"parentAgentId": MAIN}),
@@ -404,14 +409,14 @@ class TelemetrySummaryTests(unittest.TestCase):
             row("subagentStop", 5, session_id="throwaway", agent_id="sub", agent_name="intake",
                 payload={"parentAgentId": "mid"}),
         ]
-        log.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        write_logs(log, rows)
         summary = telemetry_summary.build_summary(log, Path(self.tmp.name) / ".env", gh_user=lambda: "u")
         self.assertEqual([c["session_id"] for c in summary["cards"]], [MAIN])
         self.assertEqual(summary["cards"][0]["subagent_breakdown"][0]["agent_name"], "intake")
 
     def test_card_without_otel_data_is_null(self):
-        log = Path(self.tmp.name) / "hooks.jsonl"
-        log.write_text(json.dumps(row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"})), encoding="utf-8")
+        log = Path(self.tmp.name) / "logs"
+        write_logs(log, [row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"})])
         summary = telemetry_summary.build_summary(log, Path(self.tmp.name) / ".env", gh_user=lambda: "u")
         self.assertIsNone(summary["cards"][0]["otel"])
 
@@ -469,11 +474,12 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(store.session_state(self.logs, "root"), "active")
         self.assertFalse((self.logs / "completed" / "root").exists())
 
-    def test_events_without_any_id_are_unassigned_and_never_completed(self):
+    def test_events_without_any_id_are_not_logged(self):
         store = session_store
-        store.append_event(self.logs, self.entry("sessionEnd", None))
+        self.assertIsNone(store.append_event(self.logs, self.entry("sessionEnd", None)))
+        self.assertIsNone(store.append_event(self.logs, self.entry("userPromptSubmitted", None)))
         self.assertEqual(store.session_files(self.logs, "hooks.jsonl"), [])
-        self.assertIsNone(store.complete_session(self.logs, "_unassigned"))
+        self.assertFalse((self.logs / "active" / "_unassigned").exists())
 
     def test_otel_spool_is_split_by_session_incrementally(self):
         store = session_store
@@ -493,19 +499,20 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(len((self.logs / "active" / "root" / "otel.jsonl").read_text().splitlines()), 3)
         self.assertEqual(len((self.logs / "active" / "other" / "otel.jsonl").read_text().splitlines()), 1)
 
-    def test_migrate_legacy_splits_and_completes_ended_sessions(self):
-        store = session_store
-        self.logs.mkdir()
-        rows = [
-            self.entry("sessionStart", "done"), self.entry("sessionEnd", "done"),
-            self.entry("sessionStart", "live"),
-            self.entry("subagentStart", "t", "sub", parent="live"),
-        ]
-        (self.logs / "copilot-hooks.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-        self.assertEqual(store.migrate_legacy(self.logs), {"events": 4, "sessions": 2})
-        self.assertEqual(store.session_state(self.logs, "done"), "completed")
-        self.assertEqual(store.session_state(self.logs, "live"), "active")
-        self.assertFalse((self.logs / "copilot-hooks.jsonl").exists())
+    def test_consumed_idle_spool_file_is_deleted_but_live_one_is_kept(self):
+        import os, time
+        spool = self.logs / "otel-spool"
+        spool.mkdir(parents=True)
+        line = json.dumps({"type": "span", "attributes": {"gen_ai.conversation.id": "root"}}) + "\n"
+        old, live = spool / "old.jsonl", spool / "live.jsonl"
+        for path in (old, live):
+            path.write_text(line)
+        stale = time.time() - session_store.SPOOL_RETENTION_SECONDS - 60
+        os.utime(old, (stale, stale))
+        self.assertEqual(session_store.sync_otel(self.logs), 2)
+        self.assertFalse(old.exists())
+        self.assertTrue(live.exists())
+        self.assertEqual(len((self.logs / "active" / "root" / "otel.jsonl").read_text().splitlines()), 2)
 
     def test_summary_reads_active_and_completed_sessions(self):
         store = session_store
@@ -515,7 +522,7 @@ class SessionStoreTests(unittest.TestCase):
             store.append_event(self.logs, row("sessionStart", 0, session_id=sid, payload={"initialPrompt": "PROJ-1"}))
             if done:
                 store.complete_session(self.logs, sid)
-        cards = telemetry_summary.build_summary(self.logs / "copilot-hooks.jsonl", env, lambda: "u", now_ms=T0 + 1000)["cards"]
+        cards = telemetry_summary.build_summary(self.logs, env, lambda: "u", now_ms=T0 + 1000)["cards"]
         self.assertEqual({c["session_id"]: c["log_state"] for c in cards}, {"s-done": "completed", "s-live": "active"})
 
 

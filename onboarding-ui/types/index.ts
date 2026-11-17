@@ -225,7 +225,7 @@ export type TelemetrySummary = {
   pr_check_error: string | null;
   enabled: boolean;
   flag_value: string | null;
-  log_exists: boolean;
+  logs_dir: string;
   generated_at_ist: string;
   cards: TelemetryCard[];
 };

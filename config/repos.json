@@ -6,6 +6,6 @@
   },
   "repos": [
     { "name": "customer-frontend", "tier": "core", "ui": "web", "service": null },
-    { "name": "customer-backend", "tier": "core", "ui": null, "service": "api" }
+    { "name": "customer-backend", "tier": "core", "ui": null, "service": "service" }
   ]
 }

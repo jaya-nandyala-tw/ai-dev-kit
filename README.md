@@ -171,12 +171,11 @@ or collector is needed.
 logs/active/<session-id>/{hooks.jsonl,otel.jsonl}      sessions still running
 logs/completed/<session-id>/{hooks.jsonl,otel.jsonl}   moved here when the session ends
 logs/otel-spool/*.jsonl                                raw CLI OTEL export, one file per CLI process
+                                                       (deleted once fully split and idle for 1 hour)
 logs/session-metrics.json                              collective hook + native metrics, keyed by session id
 ```
 
-Events with no session id go to `logs/active/_unassigned/` and are ignored by the summary. To convert an
-old single-file `logs/copilot-hooks.jsonl`, run `python3 .github/hooks/session_store.py migrate` (the
-original is kept as `copilot-hooks.jsonl.migrated`). `logs/` is gitignored because it holds prompt text.
+Hook events with no session id (and no sub-agent link to one) are not logged. `logs/` is gitignored because it holds prompt text.
 
 ### What each story card shows
 

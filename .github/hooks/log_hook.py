@@ -11,7 +11,7 @@ import session_store  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = PROJECT_ROOT / ".env"
-LOG_PATH = PROJECT_ROOT / "logs" / "copilot-hooks.jsonl"
+LOGS_DIR = PROJECT_ROOT / "logs"
 TELEMETRY_FLAG = "HARNESS_TELEMETRY"
 
 
@@ -107,10 +107,9 @@ def main():
     log_entry["tool_metrics_enabled"] = True
 
   # Per-session logs: logs/active/<session-id>/hooks.jsonl, moved to logs/completed/ on sessionEnd.
-  logs_dir = LOG_PATH.parent
-  root = session_store.append_event(logs_dir, log_entry)
-  if event == "sessionEnd":
-    session_store.complete_session(logs_dir, root)
+  root = session_store.append_event(LOGS_DIR, log_entry)
+  if root and event == "sessionEnd":
+    session_store.complete_session(LOGS_DIR, root)
 
   sys.exit(0)
 
