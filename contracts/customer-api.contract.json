@@ -1,0 +1,149 @@
+{
+  "api": "customer-api",
+  "endpoints": [
+    {
+      "method": "GET",
+      "path": "/api/customers",
+      "authentication": "none",
+      "behavior": {
+        "access": "Public; any caller may request the list without credentials.",
+        "no_cap": "All customers are returned; no pagination or limit.",
+        "empty_database": "Return an empty array."
+      },
+      "response": {
+        "content_type": "application/json",
+        "shape": "array",
+        "ordering": "Ascending customer ID.",
+        "excluded_fields": "No email, phone, address, password data or created_at.",
+        "items": {
+          "type": "object",
+          "additional_properties": false,
+          "properties": {
+            "id": {
+              "type": "integer"
+            },
+            "first_name": {
+              "type": "string"
+            },
+            "last_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "first_name",
+            "last_name"
+          ]
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/customers/search",
+      "authentication": "none",
+      "query_parameters": {
+        "name": {
+          "required": true,
+          "type": "string",
+          "description": "Search query for a customer's full name."
+        }
+      },
+      "behavior": {
+        "query_normalization": "Trim leading and trailing whitespace from the name query.",
+        "matching": "Case-insensitive substring matching against the customer's first and last name combined with a space.",
+        "whitespace_only_query": "Return an empty array.",
+        "missing_name": "Reject the request as invalid.",
+        "no_matches": "Return an empty array."
+      },
+      "response": {
+        "content_type": "application/json",
+        "shape": "array",
+        "ordering": "Ascending customer ID.",
+        "items": {
+          "type": "object",
+          "additional_properties": false,
+          "properties": {
+            "id": {
+              "type": "integer"
+            },
+            "first_name": {
+              "type": "string"
+            },
+            "last_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "first_name",
+            "last_name"
+          ]
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/customers/register",
+      "authentication": "none",
+      "status": "existing, unchanged",
+      "request_body": {
+        "email": "Valid email address; required.",
+        "password": "String, 8-128 characters, must satisfy password strength rules; required.",
+        "first_name": "String, 1-50 characters, not blank; required.",
+        "last_name": "String, 1-50 characters, not blank; required.",
+        "phone": "Optional string, max 20 characters, valid phone number; blank is stored as null.",
+        "address": "Optional string, max 200 characters."
+      },
+      "responses": {
+        "201": "Customer details (id, email, first_name, last_name, phone, address, created_at).",
+        "409": "Email is already registered.",
+        "422": "Validation error or weak password."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/login",
+      "authentication": "none",
+      "status": "existing, unchanged",
+      "request_body": {
+        "email": "Valid email address; required.",
+        "password": "String, 1-128 characters; required."
+      },
+      "responses": {
+        "200": "Token response: access_token, token_type ('bearer'), expires_in, customer (full customer details).",
+        "401": "Invalid email or password."
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/customers/me",
+      "authentication": "bearer",
+      "status": "existing, unchanged",
+      "responses": {
+        "200": "Signed-in customer's details (id, email, first_name, last_name, phone, address, created_at).",
+        "401": "Not authenticated."
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/customers/{customer_id}",
+      "authentication": "bearer",
+      "status": "existing, unchanged",
+      "path_parameters": {
+        "customer_id": {
+          "type": "integer"
+        }
+      },
+      "responses": {
+        "200": "Customer details; only for the signed-in customer's own id.",
+        "401": "Not authenticated.",
+        "403": "You may only view your own details.",
+        "404": "Customer not found."
+      }
+    }
+  ],
+  "route_order": "Literal routes (/api/customers, /api/customers/search, /api/customers/register, /api/customers/me) must be matched before /api/customers/{customer_id}.",
+  "unchanged_behavior": [
+    "Customer detail access remains self-only; the list and search contracts do not change existing detail authorization behavior."
+  ]
+}
