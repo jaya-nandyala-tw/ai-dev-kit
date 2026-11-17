@@ -6,8 +6,8 @@ import { fetchTelemetry } from "@/lib/apiClient";
 import type { TelemetryCard, TelemetryOtel, TelemetryStage, TelemetrySummary } from "@/types";
 
 const REFRESH_MS = 30_000;
-const PAGE_SIZES = [2, 3, 5, 10];
-const DEFAULT_PAGE_SIZE = 2;
+const PAGE_SIZES = [1, 2, 3, 5, 10];
+const DEFAULT_PAGE_SIZE = 1;
 
 function formatSessionDate(value: string): string {
   return value.replace(/^(\d{4})-(\d{2})-(\d{2})/, (_, year: string, month: string, day: string) =>
@@ -103,7 +103,7 @@ export default function TelemetryPage() {
   );
 
   return (
-    <div className="max-w-7xl mx-auto space-y-8 anim-fade-in-up">
+    <div className="tele-scope max-w-7xl mx-auto space-y-8 anim-fade-in-up">
       <div>
         <p className="label-micro mb-2">Telemetry</p>
         <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-3 max-w-2xl">User story sessions.</h1>
@@ -209,7 +209,7 @@ function Pagination({
         Showing {first}–{last} of {total} sessions
       </span>
       <div className="flex flex-wrap items-center gap-3">
-        <label className="flex items-center gap-2 text-[var(--muted)]">
+        <label className="flex items-center gap-2 whitespace-nowrap text-[var(--muted)]">
           Per page
           <select className="field-input" value={pageSize} onChange={(event) => onPageSize(Number(event.target.value))}>
             {PAGE_SIZES.map((size) => <option key={size} value={size}>{size}</option>)}
@@ -277,146 +277,166 @@ function StoryCard({ card }: { card: TelemetryCard }) {
     };
   });
 
+  const AVATAR_COLORS = ["#e8563f", "#6dbbb3", "#f5b83d", "#5b7fd6", "#b0764f"];
+  const share = (ms: number) => (overallDuration > 0 ? Math.min(Math.round((ms / overallDuration) * 100), 100) : 0);
+
   return (
-    <article className="panel-flat p-5 sm:p-6 space-y-5">
-      <header className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-4">
-        <div className="min-w-0">
-          <h2 className="text-lg sm:text-xl font-bold tracking-tight">
-            Story: <span style={{ color: "var(--accent)" }}>{card.story_keys.join(", ")}</span>
+    <article className="tele-card">
+      <header className="tele-head grid gap-5 p-5 sm:p-7 lg:grid-cols-[minmax(0,1fr)_17rem]">
+        <div className="min-w-0 space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            {card.story_keys.map((key) => (
+              <span key={key} className="badge" style={{ color: "var(--t-coral)", borderColor: "var(--t-coral)" }}>
+                {key}
+              </span>
+            ))}
+            <span className="badge" style={{ color: statusColor, borderColor: statusColor, background: "var(--t-card)" }}>
+              <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: statusColor }} />
+              {idle ? "Idle" : inProgress ? "In progress" : "Completed"}
+            </span>
+            <span className="badge text-[var(--muted)]" style={{ background: "var(--t-card)" }}>Phase · {STAGE_LABELS[card.stage]}</span>
+          </div>
+          <h2 className="tele-serif break-words text-base font-bold leading-snug sm:text-lg" title={card.story_prompt}>
+            {card.story_prompt.length > 160 ? `${card.story_prompt.slice(0, 160)}…` : card.story_prompt}
           </h2>
-          <p className="mt-2 text-sm text-[var(--muted)] whitespace-normal break-words" title={card.story_prompt}>
-            {card.story_prompt.length > 180 ? `${card.story_prompt.slice(0, 180)}…` : card.story_prompt}
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-[var(--muted)]">
+            <span className="flex items-center gap-2">
+              <span className="tele-avatar" style={{ background: "var(--t-teal)", height: 24, width: 24, fontSize: 11 }}>{card.user_id.slice(0, 1)}</span>
+              {card.user_id}
+            </span>
+            <span aria-hidden>·</span>
+            <span>{formatSessionDate(card.session_start_ist)} → {formatSessionDate(card.session_end_ist)}</span>
           </p>
-          <p className="mono text-xs text-[var(--muted)] mt-2">User: {card.user_id}</p>
         </div>
-        <div className="flex flex-col items-end gap-2 text-right">
-          <p className="text-xs leading-4 text-[var(--muted)]">Overall execution</p>
-          <p className="mono text-xl sm:text-2xl leading-none font-bold tracking-tight whitespace-nowrap" style={{ color: "var(--ok)" }}>
+
+        <div className="tele-hero p-5">
+          <svg className="pointer-events-none absolute -right-6 -top-6 opacity-30" width="150" height="150" viewBox="0 0 150 150" fill="none" aria-hidden>
+            <circle cx="95" cy="55" r="62" stroke="#fff" strokeWidth="10" />
+            <circle cx="95" cy="55" r="42" stroke="#f5b83d" strokeWidth="10" />
+            <circle cx="95" cy="55" r="22" stroke="#fff" strokeWidth="10" />
+          </svg>
+          <p className="relative text-xs font-medium uppercase tracking-widest opacity-80">Overall execution</p>
+          <p className="tele-serif relative mt-2 whitespace-nowrap text-3xl font-bold leading-none sm:text-4xl">
             {formatDuration(card.session_duration_ms)}
           </p>
+          <p className="relative mt-3 text-xs opacity-80">Active time, idle gaps excluded</p>
         </div>
       </header>
 
-      <div className="border-t border-[var(--border-soft)]" />
+      <div className="space-y-6 p-5 sm:p-7">
+        <section className="tele-soft-panel px-4 pb-5 pt-8 sm:px-6" aria-label="Session metrics">
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-8 sm:grid-cols-3 lg:grid-cols-6">
+            <Kpi label="Manual review" value={formatDuration(card.manual_review_ms)} color="#e8563f" glyph="M" />
+            <Kpi label="Sub-agents" value={String(card.subagent_count)} color="#6dbbb3" glyph="A" />
+            <Kpi label="Skills" value={String(card.skill_count)} color="#f5b83d" glyph="S" />
+            <Kpi label="Retries" value={card.retry_count === null ? "–" : String(card.retry_count)} hint={card.retry_count === null ? "Not captured" : undefined} color="#5b7fd6" glyph="R" />
+            <Kpi label="Errors" value={card.error_count === null ? "–" : String(card.error_count)} hint={card.error_count === null ? "Not captured" : undefined} color="#c4383d" glyph="E" tone={card.error_count ? "danger" : undefined} />
+            <Kpi label="Prompts" value={String(card.prompt_count)} color="#b0764f" glyph="P">
+              <button
+                type="button"
+                onClick={() => setShowPromptHistory(true)}
+                className="mt-1 text-xs underline underline-offset-4 text-[var(--muted)] hover:text-[var(--text)]"
+                aria-label={`View history of ${card.prompt_count} prompts`}
+              >
+                View history
+              </button>
+            </Kpi>
+          </dl>
+        </section>
 
-      <div className="flex items-start gap-4 sm:gap-6">
-      <dl className="grid min-w-0 flex-1 grid-cols-2 gap-x-4 gap-y-5 sm:gap-x-6">
-        <Metric label="Manual review" value={formatDuration(card.manual_review_ms)} />
-        <Metric label="Sub-agents" value={String(card.subagent_count)} />
-        <Metric label="Skills" value={String(card.skill_count)} />
-        <Metric label="Session start" value={formatSessionDate(card.session_start_ist)} small />
-        <Metric label="Session end" value={formatSessionDate(card.session_end_ist)} small />
-        <div className="min-w-0">
-          <dt className="text-sm text-[var(--muted)] mb-2">Session status</dt>
-          <dd>
-            <span className="badge" style={{ color: statusColor, borderColor: statusColor }}>
-              <span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ background: statusColor }} />
-              {idle ? "Idle" : inProgress ? "In progress" : "Completed"}
-            </span>
-          </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-sm text-[var(--muted)] mb-2">Current phase</dt>
-          <dd>
-            <span className="badge" style={{ color: "var(--accent)", borderColor: "var(--accent)" }}>
-              {STAGE_LABELS[card.stage]}
-            </span>
-          </dd>
-        </div>
-      </dl>
+        <div className="grid gap-8 lg:grid-cols-2">
+          <section aria-label="Agent execution breakdown">
+            <h3 className="tele-serif mb-4 text-xl font-bold">Sub-agents</h3>
+            <ul className="space-y-3">
+              {stageExecutions.map((stage, index) => {
+                const done = stage.ranCount > 0;
+                const percent = share(stage.duration_ms);
+                return (
+                  <li key={stage.label} className="tele-row p-3.5">
+                    <div className="flex items-center gap-3">
+                      <span className="tele-avatar" style={{ background: done ? AVATAR_COLORS[index % AVATAR_COLORS.length] : "var(--border)" }}>
+                        {stage.label.slice(0, 1)}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className={`text-sm font-bold ${done ? "" : "text-[var(--muted)]"}`}>{stage.label}</p>
+                        {stage.agents.map((agent) => (
+                          <p key={agent.agent_name} className="mono truncate text-[11px] text-[var(--muted-soft)]">
+                            {agent.agent_name}{agent.runs > 0 ? ` · ${agent.runs} run${agent.runs > 1 ? "s" : ""}` : ""}
+                          </p>
+                        ))}
+                      </div>
+                      <div className="text-right">
+                        <p className={`mono text-sm font-bold ${done ? "" : "text-[var(--muted-soft)]"}`}>
+                          {done ? formatDuration(stage.duration_ms) : "Not called"}
+                        </p>
+                        {done && <p className="text-[11px] text-[var(--muted)]">{percent}% of session</p>}
+                      </div>
+                    </div>
+                    <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--border-soft)" }}>
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{ width: `${percent}%`, background: AVATAR_COLORS[index % AVATAR_COLORS.length] }}
+                        role="meter"
+                        aria-label={`${stage.label} execution time`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={percent}
+                        aria-valuetext={`${formatDuration(stage.duration_ms)} of ${formatDuration(overallDuration)} overall execution`}
+                      />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
 
-      <div className="grid w-40 shrink-0 grid-cols-2 items-start gap-3 sm:w-44">
-        <CalendarMetric label="Retries" value={card.retry_count === null ? "Not captured" : String(card.retry_count)} />
-        <CalendarMetric label="Errors" value={card.error_count === null ? "Not captured" : String(card.error_count)} />
-        <div className="col-span-2 w-20 justify-self-center flex flex-col items-center gap-2">
-        <CalendarMetric label="Prompts" value={String(card.prompt_count)} />
-        <button
-          type="button"
-          onClick={() => setShowPromptHistory(true)}
-          className="text-xs underline underline-offset-4 text-[var(--muted)] hover:text-[var(--text)]"
-          aria-label={`View history of ${card.prompt_count} prompts`}
-        >
-          View history
-        </button>
+          <section aria-label="Skill execution breakdown">
+            <h3 className="tele-serif mb-1 text-xl font-bold">Skills</h3>
+            <p className="mb-4 text-xs text-[var(--muted)]">Skills run inside the calling agent, so times are estimates.</p>
+            <ul className="space-y-3">
+              {skillRows.map((skill, index) => {
+                const done = skill.runs > 0;
+                const percent = share(skill.duration_ms);
+                const color = AVATAR_COLORS[(index + 2) % AVATAR_COLORS.length];
+                return (
+                  <li key={skill.skill_name} className="tele-row p-3.5">
+                    <div className="flex items-center gap-3">
+                      <span className="tele-avatar" style={{ background: done ? color : "var(--border)" }}>{skill.skill_name.slice(0, 1)}</span>
+                      <div className="min-w-0 flex-1">
+                        <p className={`mono truncate text-sm font-bold ${done ? "" : "text-[var(--muted)]"}`}>{skill.skill_name}</p>
+                        {skill.runs > 1 && <p className="text-[11px] text-[var(--muted-soft)]">{skill.runs} runs</p>}
+                      </div>
+                      <div className="text-right">
+                        <p className={`mono text-sm font-bold ${done ? "" : "text-[var(--muted-soft)]"}`}>
+                          {done ? `~${formatDuration(skill.duration_ms)}` : "Not called"}
+                        </p>
+                        {done && <p className="text-[11px] text-[var(--muted)]">{percent}% of session</p>}
+                      </div>
+                    </div>
+                    <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--border-soft)" }}>
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{ width: `${percent}%`, background: color }}
+                        role="meter"
+                        aria-label={`${skill.skill_name} estimated time`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={percent}
+                      />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
         </div>
+
+        <NativeMetrics otel={card.otel} />
+
+        <p className="mono truncate text-[10px] text-[var(--muted-soft)]" title={card.session_id}>
+          Session ID: {card.session_id}
+        </p>
       </div>
-      </div>
-
-      <div className="border-t border-[var(--border-soft)]" />
-
-      <section>
-        <h3 className="text-base sm:text-lg font-bold mb-4">Agent execution breakdown</h3>
-          <ul className="grid grid-cols-1 gap-x-5 gap-y-5 sm:grid-cols-2">
-            {stageExecutions.map((stage) => {
-              const width = overallDuration > 0 ? Math.min((stage.duration_ms / overallDuration) * 100, 100) : 0;
-              return (
-                <li key={stage.label}>
-                  <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 mb-2">
-                    <span className={`text-sm font-semibold ${stage.ranCount === 0 ? "text-[var(--muted)]" : ""}`}>{stage.label}</span>
-                    <span className="mono text-xs text-[var(--muted)]">{formatDuration(stage.duration_ms)}</span>
-                  </div>
-                  <div className="h-2.5 w-full overflow-hidden rounded-full" style={{ background: "var(--border)" }}>
-                    <div
-                      className="h-full rounded-full transition-all"
-                      style={{ width: `${width}%`, background: "var(--ok)" }}
-                      role="meter"
-                      aria-label={`${stage.label} execution time`}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={width}
-                      aria-valuetext={`${formatDuration(stage.duration_ms)} of ${formatDuration(overallDuration)} overall execution`}
-                    />
-                  </div>
-                  <ul className="mt-2 space-y-1">
-                    {stage.agents.map((agent) => (
-                      <li key={agent.agent_name} className={`flex items-baseline justify-between gap-2 text-xs ${agent.runs === 0 ? "text-[var(--muted-soft)]" : "text-[var(--muted)]"}`}>
-                        <span className="mono truncate">{agent.agent_name}{agent.runs > 1 ? ` · ${agent.runs} runs` : ""}</span>
-                        <span className="mono">{agent.runs === 0 ? "Not called" : formatDuration(agent.duration_ms)}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </li>
-              );
-            })}
-          </ul>
-      </section>
-
-      <section>
-        <h3 className="text-base sm:text-lg font-bold mb-1">Skill execution breakdown</h3>
-        <p className="text-xs text-[var(--muted)] mb-4">Skills run inside the calling agent, so times are estimates.</p>
-        <ul className="grid grid-cols-1 gap-x-5 gap-y-5 sm:grid-cols-2">
-          {skillRows.map((skill) => {
-            const width = overallDuration > 0 ? Math.min((skill.duration_ms / overallDuration) * 100, 100) : 0;
-            return (
-              <li key={skill.skill_name}>
-                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 mb-2">
-                  <span className={`mono text-sm font-semibold ${skill.runs === 0 ? "text-[var(--muted)]" : ""}`}>
-                    {skill.skill_name}{skill.runs > 1 ? ` · ${skill.runs} runs` : ""}
-                  </span>
-                  <span className="mono text-xs text-[var(--muted)]">{skill.runs === 0 ? "Not called" : `~${formatDuration(skill.duration_ms)}`}</span>
-                </div>
-                <div className="h-2.5 w-full overflow-hidden rounded-full" style={{ background: "var(--border)" }}>
-                  <div
-                    className="h-full rounded-full transition-all"
-                    style={{ width: `${width}%`, background: "var(--accent)" }}
-                    role="meter"
-                    aria-label={`${skill.skill_name} estimated time`}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={width}
-                  />
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      </section>
-
-      <NativeMetrics otel={card.otel} />
-
-      <p className="mono text-[10px] text-[var(--muted-soft)] truncate" title={card.session_id}>
-        Session ID: {card.session_id}
-      </p>
       <PromptHistoryDialog
         open={showPromptHistory}
         card={card}
@@ -500,24 +520,48 @@ function PromptHistoryDialog({
   );
 }
 
-function CalendarMetric({ label, value, compact = false }: { label: string; value: string; compact?: boolean }) {
+function Kpi({
+  label,
+  value,
+  hint,
+  tone,
+  color,
+  glyph,
+  children,
+}: {
+  label: string;
+  value: string;
+  hint?: string;
+  tone?: "danger";
+  color: string;
+  glyph: string;
+  children?: React.ReactNode;
+}) {
   return (
-    <div className="w-full min-w-0 overflow-hidden rounded-md border border-[var(--border)] text-center">
-      <div className="py-1 px-1 text-[10px] font-semibold uppercase tracking-wide" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
-        {label}
-      </div>
-      <div className={`flex min-h-12 items-center justify-center break-words px-1 py-2 font-bold tabular-nums ${compact || value === "Not captured" ? "text-xs" : "text-2xl"}`}>
-        {value}
-      </div>
+    <div className="tele-tile min-w-0 px-3 pb-3 pt-5 text-center">
+      <span className="tele-tile-icon" style={{ background: color }} aria-hidden>{glyph}</span>
+      <dt className="text-xs font-bold">{label}</dt>
+      <dd className="mt-2 flex flex-col items-center">
+        <span className="tele-serif text-2xl font-bold tabular-nums leading-tight" style={tone === "danger" ? { color: "var(--danger)" } : undefined}>
+          {value}
+        </span>
+        {hint && <span className="text-[11px] text-[var(--muted-soft)]">{hint}</span>}
+        {children}
+      </dd>
     </div>
   );
 }
 
 function NativeMetrics({ otel }: { otel: TelemetryOtel | null }) {
   return (
-    <section>
-      <div className="border-t border-[var(--border-soft)] mb-4" />
-      <h3 className="text-base sm:text-lg font-bold mb-4">CLI native metrics (OTEL)</h3>
+    <details className="tele-hero">
+      <summary className="relative flex cursor-pointer flex-wrap items-center justify-between gap-2 px-5 py-4">
+        <span className="tele-serif text-lg font-bold">CLI native metrics (OTEL)</span>
+        <span className="mono text-xs opacity-90">
+          {otel ? `${otel.total_tokens.toLocaleString()} tokens · ${otel.ai_credits} credits` : "Not captured"}
+        </span>
+      </summary>
+      <div className="relative bg-[var(--t-card)] p-5 text-[var(--text)]">
       {!otel ? (
         <p className="text-xs text-[var(--muted)]">
           Not captured — start the CLI with <span className="mono">scripts/copilot-otel.sh</span> to record tokens, AI credits and tool spans.
@@ -552,7 +596,8 @@ function NativeMetrics({ otel }: { otel: TelemetryOtel | null }) {
           </div>
         </>
       )}
-    </section>
+      </div>
+    </details>
   );
 }
 

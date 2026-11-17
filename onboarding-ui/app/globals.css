@@ -153,6 +153,115 @@ body {
   white-space: nowrap;
 }
 
+/* ── Telemetry page: soft dashboard style (scoped, other pages unaffected) ─ */
+
+.tele-scope {
+  --t-beige: #f3e9e1;
+  --t-mint: #e8f4f1;
+  --t-teal: #6dbbb3;
+  --t-teal-strong: #4f9f97;
+  --t-coral: #e8563f;
+  --t-yellow: #f5b83d;
+  --t-card: #ffffff;
+  --t-shadow: 0 10px 30px -12px rgba(120, 80, 50, 0.25);
+}
+
+:root[data-theme="dark"] .tele-scope,
+.dark .tele-scope {
+  --t-beige: #1c1815;
+  --t-mint: #14211f;
+  --t-teal: #3f8c85;
+  --t-teal-strong: #5bb3aa;
+  --t-card: #141210;
+  --t-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.6);
+}
+
+.tele-scope .panel-flat {
+  border-radius: 24px;
+  border-color: transparent;
+  box-shadow: var(--t-shadow);
+}
+
+.tele-scope .btn,
+.tele-scope .badge {
+  border-radius: 999px;
+}
+
+.tele-scope .field-input {
+  border-radius: 14px;
+}
+
+.tele-serif {
+  font-family: ui-serif, Georgia, "Roboto Slab", Rockwell, serif;
+  letter-spacing: -0.01em;
+}
+
+.tele-card {
+  overflow: hidden;
+  border-radius: 28px;
+  background: var(--t-card);
+  box-shadow: var(--t-shadow);
+}
+
+.tele-head {
+  background: var(--t-beige);
+}
+
+.tele-soft-panel {
+  border-radius: 24px;
+  background: var(--t-mint);
+}
+
+.tele-tile {
+  position: relative;
+  border-radius: 18px;
+  background: var(--t-card);
+  box-shadow: var(--t-shadow);
+}
+
+.tele-tile-icon {
+  position: absolute;
+  top: -14px;
+  left: 50%;
+  display: grid;
+  height: 28px;
+  width: 28px;
+  transform: translateX(-50%);
+  place-items: center;
+  border-radius: 999px;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.tele-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 22px;
+  background: var(--t-teal);
+  color: #fff;
+  box-shadow: var(--t-shadow);
+}
+
+.tele-row {
+  border-radius: 18px;
+  background: var(--t-card);
+  box-shadow: var(--t-shadow);
+}
+
+.tele-avatar {
+  display: grid;
+  height: 36px;
+  width: 36px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 999px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
 /* ── Motion ─────────────────────────────────────────────────────────────── */
 
 /* NOTE: every keyframe below ends on `transform: none` (not translateY(0)/scale(1)) on
