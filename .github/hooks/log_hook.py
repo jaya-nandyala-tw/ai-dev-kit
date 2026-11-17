@@ -6,6 +6,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import session_store  # noqa: E402
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = PROJECT_ROOT / ".env"
 LOG_PATH = PROJECT_ROOT / "logs" / "copilot-hooks.jsonl"
@@ -103,9 +106,11 @@ def main():
     log_entry["user_id"] = resolve_github_user()
     log_entry["tool_metrics_enabled"] = True
 
-  LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-  with LOG_PATH.open("a", encoding="utf-8") as f:
-    f.write(json.dumps(log_entry) + "\n")
+  # Per-session logs: logs/active/<session-id>/hooks.jsonl, moved to logs/completed/ on sessionEnd.
+  logs_dir = LOG_PATH.parent
+  root = session_store.append_event(logs_dir, log_entry)
+  if event == "sessionEnd":
+    session_store.complete_session(logs_dir, root)
 
   sys.exit(0)
 

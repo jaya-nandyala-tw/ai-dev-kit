@@ -138,27 +138,75 @@ excluded outright rather than half-genericized.
 
 ## Hook event telemetry (`HARNESS_TELEMETRY`)
 
-`.github/hooks/logger.json` registers `.github/hooks/log_hook.py` for session start/end, user
-prompts, agent stops, sub-agent start/stop, and tool lifecycle events (`preToolUse`, `postToolUse`,
-`postToolUseFailure`). It only appends to `logs/copilot-hooks.jsonl` when `.env` at the repo root contains
-`HARNESS_TELEMETRY=1` (copy `.env.example`); `0` or a missing flag disables logging. The flag is read
-on every event, so no restart is needed.
+Per-session telemetry for story runs: hook events and the Copilot CLI's native OTEL spans are stored
+per session, merged into one card per user story, and shown on the **Telemetry** page of the
+onboarding UI. Python 3.9+ standard library only (plus `gh` and `copilot` on the PATH); no OTEL SDK
+or collector is needed.
 
-`python3 .github/hooks/telemetry_summary.py` (or `@telemetry`) prints one card per user-story
-session: GitHub user, story, session start/end (IST), overall execution, unique sub-agent count and
-execution breakdown, estimated manual review time, retries, errors, and prompt count/history.
-Sessions are associated with ticket keys found in prompts; multiple sessions for the same story
-remain separate cards. Overall execution excludes idle time after the last recorded activity.
-Retries count repeated failed tool calls with the same tool and arguments in the same agent/session
-scope; errors count recorded tool-failure events. Historical sessions without tool-event capture
-show these metrics as **Not captured**.
+### Enable and run
 
-The onboarding UI under **Telemetry** (`/telemetry`) uses the same summary script and refreshes
-every 30 seconds. It includes prompt-history popups, user/story/stage filters, and an overall
-summary of unique stories. PR creation is verified through `gh` in the repositories configured in
-`config/repos.json`; failed verification is shown as **Unavailable**. Agent activity determines
-the inferred stage, with verified PR creation taking precedence. A session ending does not itself
-mean that the story is complete.
+1. Copy `.env.example` to `.env` and set `HARNESS_TELEMETRY=1` (`0` or missing disables logging; the
+   flag is read on every event, so no restart is needed).
+2. Start the CLI with `scripts/copilot-otel.sh`. It starts the `story` agent by default (`--agent <name>`
+   overrides it), passes other args through to `copilot`, and, when the flag is `1`, makes the CLI
+   write native OTEL spans to `logs/otel-spool/`.
+3. View results with `python3 .github/hooks/telemetry_summary.py` (add `--json` for JSON)
+   or the `/telemetry` page (refreshes every 30 seconds).
+
+### How capture works
+
+- `.github/hooks/logger.json` registers `.github/hooks/log_hook.py` for `sessionStart`, `sessionEnd`,
+  `userPromptSubmitted`, `agentStop`, `subagentStart`, `subagentStop`, `preToolUse`, `postToolUse` and
+  `postToolUseFailure`. Each event is stamped with the GitHub user (from `gh`) and appended to
+  `logs/active/<session-id>/hooks.jsonl`.
+- Sub-agents log under their own ids; `.github/hooks/session_store.py` records parent links in
+  `logs/.lineage.jsonl` and routes every event and OTEL span to its root session.
+- On `sessionEnd` the session's OTEL spans are flushed and the folder moves to `logs/completed/`. A
+  completed session that receives new events (resumed) moves back to `active/`.
+- OTEL spans are split from the raw spool into each session's `otel.jsonl`, joined by
+  `gen_ai.conversation.id`, whenever a session ends or the summary runs
+  (`python3 .github/hooks/session_store.py sync`).
+
+```
+logs/active/<session-id>/{hooks.jsonl,otel.jsonl}      sessions still running
+logs/completed/<session-id>/{hooks.jsonl,otel.jsonl}   moved here when the session ends
+logs/otel-spool/*.jsonl                                raw CLI OTEL export, one file per CLI process
+logs/session-metrics.json                              collective hook + native metrics, keyed by session id
+```
+
+Events with no session id go to `logs/active/_unassigned/` and are ignored by the summary. To convert an
+old single-file `logs/copilot-hooks.jsonl`, run `python3 .github/hooks/session_store.py migrate` (the
+original is kept as `copilot-hooks.jsonl.migrated`). `logs/` is gitignored because it holds prompt text.
+
+### What each story card shows
+
+- **Header:** story key(s), the opening request (the first `@story` prompt, else the first prompt that
+  contains the key), GitHub user, overall execution, session start/end (IST), session status
+  (**In progress**, **Idle**, **Completed**) and the **current phase**.
+- **Overall execution** counts active time only: gaps over 30 minutes between events are dropped, and
+  the end time is the last activity rather than `sessionEnd`.
+- **Manual review** is the time between the agent stopping and your next prompt (waits over 30 minutes
+  count as idle). A wait still in progress counts while it is within 30 minutes.
+- **Agent execution breakdown:** only sub-agents the `story` agent launched, grouped by unique name with
+  run counts: Intake (`intake`), Implementation (`implement`), Verify (`verify`) and Git (`git`).
+  Steps that have not run show **Not called**. `code-review` appears here only if it ran as a sub-agent.
+- **Skill execution breakdown:** `skill` tool calls such as `plan-story` and `code-review`, with a skill
+  count. Skills emit no start/stop events, so each time is an estimate: from the skill call to the next
+  sub-agent start, agent stop, prompt or skill call.
+- **Current phase** is inferred from sub-agents, skills and tool use (`plans/` and `codebase/` edits,
+  `git commit/push`, `gh pr create`) and never moves backwards. A PR verified through `gh` in the repos
+  configured in `config/repos.json` takes precedence; failed verification shows **Unavailable**. A
+  session ending does not itself mean the story is complete.
+- **Retries / errors:** retries are repeated failed tool calls with the same tool and arguments in the
+  same agent scope; errors are recorded tool-failure events. Sessions without tool events show
+  **Not captured**.
+- **Prompts:** count plus a history popup. Cards can be filtered by user, story and stage.
+- **CLI native metrics (OTEL):** tokens (input/output/cache), AI credits, models, LLM calls and latency,
+  and per-tool calls, failures and latency, or **Not captured** if the session was not started via the
+  launcher.
+
+Sessions are associated with ticket keys found in prompts; multiple sessions for the same story remain
+separate cards.
 
 ## Contributing
 

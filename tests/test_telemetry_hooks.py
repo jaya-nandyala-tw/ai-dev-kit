@@ -18,6 +18,7 @@ def _load(name):
     return module
 
 
+session_store = _load("session_store")
 log_hook = _load("log_hook")
 telemetry_summary = _load("telemetry_summary")
 
@@ -68,7 +69,7 @@ class TelemetryFlagTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as exit_ctx:
                 log_hook.main()
         self.assertEqual(exit_ctx.exception.code, 0)
-        return log_path
+        return log_path.parent / "active" / "s1" / "hooks.jsonl"
 
     def test_disabled_flag_writes_nothing(self):
         self.assertFalse(self._run_hook("0").exists())
@@ -96,9 +97,9 @@ class TelemetrySummaryTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def summarise(self, rows, gh_user=lambda: "gh-fallback"):
+    def summarise(self, rows, gh_user=lambda: "gh-fallback", now_ms=None):
         self.log.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot-json\n")
-        return telemetry_summary.build_summary(self.log, self.env, gh_user)
+        return telemetry_summary.build_summary(self.log, self.env, gh_user, now_ms=now_ms or T0 + 836_000)
 
     def story_session(self, end=False):
         rows = [
@@ -189,6 +190,30 @@ class TelemetrySummaryTests(unittest.TestCase):
             {"agent_name": "verify", "runs": 1, "duration_mins": 0.5, "duration_ms": 30000},
         ])
 
+    def waiting_rows(self):
+        return [
+            row("sessionStart", 0),
+            row("userPromptSubmitted", 1, payload={"prompt": "do PROJ-7"}),
+            row("agentStop", 61),
+        ]
+
+    def test_open_wait_for_user_counts_as_manual_review(self):
+        card = self.summarise(self.waiting_rows(), now_ms=T0 + 121_000)["cards"][0]
+        self.assertEqual(card["manual_review_ms"], 60_000)
+        self.assertEqual(card["status"], "in-progress")
+        self.assertEqual(card["session_duration_ms"], 121_000)
+
+    def test_session_idle_too_long_is_idle_and_wait_not_counted(self):
+        card = self.summarise(self.waiting_rows(), now_ms=T0 + 3 * 3600 * 1000)["cards"][0]
+        self.assertEqual(card["manual_review_ms"], 0)
+        self.assertEqual(card["status"], "idle")
+        self.assertEqual(card["session_duration_ms"], 61_000)
+
+    def test_wait_longer_than_idle_timeout_is_not_manual_review(self):
+        rows = self.waiting_rows() + [row("userPromptSubmitted", 61 + 3600, payload={"prompt": "back"})]
+        card = self.summarise(rows, now_ms=T0 + 3700_000)["cards"][0]
+        self.assertEqual(card["manual_review_ms"], 0)
+
     def test_session_end_marks_completed(self):
         card = self.summarise(self.story_session(end=True))["cards"][0]
         self.assertEqual(card["status"], "completed")
@@ -248,6 +273,59 @@ class TelemetrySummaryTests(unittest.TestCase):
             card = self.summarise(rows)["cards"][0]
             self.assertEqual(card["stage"], stage)
 
+    def test_story_agent_writing_plan_file_moves_stage_to_planning(self):
+        rows = [
+            row("sessionStart", 0, payload={"initialPrompt": "implement PROJ-9"}),
+            row("subagentStart", 5, agent_id="a1", agent_name="intake"),
+            row("subagentStop", 9, agent_id="a1", agent_name="intake"),
+            row("preToolUse", 20, tool_name="create",
+                payload={"toolArgs": {"path": "/repo/plans/active/PROJ-9-x.md", "file_text": "#"}}),
+        ]
+        self.assertEqual(self.summarise(rows)["cards"][0]["stage"], "planning")
+        rows.append(row("preToolUse", 30, tool_name="edit",
+                        payload={"toolArgs": {"path": "/repo/codebase/web/src/a.ts"}}))
+        self.assertEqual(self.summarise(rows)["cards"][0]["stage"], "implementation")
+
+    def test_story_agent_without_start_event_still_contributes_stage(self):
+        rows = [
+            row("sessionStart", 0, payload={"initialPrompt": "implement PROJ-9"}),
+            row("preToolUse", 20, session_id="story-agent", agent_id="story-agent", tool_name="create",
+                payload={"parentAgentId": MAIN, "toolArgs": {"path": "plans/active/PROJ-9-x.md"}}),
+            row("subagentStop", 30, session_id=MAIN, agent_id="story-agent", agent_name="story",
+                payload={"parentAgentId": MAIN}),
+        ]
+        cards = self.summarise(rows)["cards"]
+        self.assertEqual([c["stage"] for c in cards], ["planning"])
+
+    def test_breakdown_lists_only_launched_subagents_and_overall_drops_long_idle(self):
+        rows = [
+            row("sessionStart", 0),
+            row("userPromptSubmitted", 1, payload={"prompt": "implement PROJ-9"}),
+            row("subagentStart", 3, session_id="x", agent_id="in", agent_name="intake", payload={"parentAgentId": "st"}),
+            row("subagentStop", 13, session_id="x", agent_id="in", agent_name="intake", payload={"parentAgentId": "st"}),
+            row("subagentStop", 14, session_id="x", agent_id="st", agent_name="story", payload={"parentAgentId": MAIN}),
+            row("preToolUse", 14 + 3 * 3600, tool_name="bash"),
+            row("agentStop", 20 + 3 * 3600),
+        ]
+        card = self.summarise(rows, now_ms=T0 + (21 + 3 * 3600) * 1000 + 3 * 3600 * 1000)["cards"][0]
+        self.assertEqual([b["agent_name"] for b in card["subagent_breakdown"]], ["intake"])
+        self.assertEqual(card["subagent_count"], 1)
+        self.assertEqual(card["session_duration_ms"], 14_000 + 6_000)  # 3h idle gap excluded
+
+    def test_breakdown_only_includes_subagents_called_by_story_agent(self):
+        rows = [
+            row("sessionStart", 0),
+            row("userPromptSubmitted", 1, payload={"prompt": "implement PROJ-9"}),
+            row("subagentStop", 50, session_id="x", agent_id="st", agent_name="story", payload={"parentAgentId": MAIN}),
+            row("subagentStart", 3, session_id="x", agent_id="in", agent_name="intake", payload={"parentAgentId": "st"}),
+            row("subagentStop", 13, session_id="x", agent_id="in", agent_name="intake", payload={"parentAgentId": "st"}),
+            row("subagentStart", 5, session_id="x", agent_id="ex", agent_name="explore", payload={"parentAgentId": "in"}),
+            row("subagentStop", 8, session_id="x", agent_id="ex", agent_name="explore", payload={"parentAgentId": "in"}),
+        ]
+        card = self.summarise(rows)["cards"][0]
+        self.assertEqual([b["agent_name"] for b in card["subagent_breakdown"]], ["intake"])
+        self.assertEqual(card["subagent_count"], 1)
+
     def test_unknown_stage_without_agent_activity(self):
         card = self.summarise([
             row("userPromptSubmitted", 0, payload={"prompt": "Work on PROJ-33"}),
@@ -284,6 +362,161 @@ class TelemetrySummaryTests(unittest.TestCase):
             completed, error = telemetry_summary.verify_story_prs({"PROJ-33"}, Path(self.tmp.name))
         self.assertEqual(completed, [])
         self.assertIn("Could not verify story PRs", error)
+
+    def test_otel_spans_merge_into_session_card_and_collective_json(self):
+        log = Path(self.tmp.name) / "hooks.jsonl"
+        log.write_text("\n".join(json.dumps(r) for r in [
+            row("sessionStart", 0, payload={"initialPrompt": "work on PROJ-5"}),
+            row("sessionEnd", 60),
+        ]), encoding="utf-8")
+        spans = [
+            {"type": "span", "name": "chat m", "startTime": [10, 0], "endTime": [12, 0], "status": {"code": 0},
+             "attributes": {"gen_ai.operation.name": "chat", "gen_ai.conversation.id": MAIN,
+                            "gen_ai.request.model": "m", "gen_ai.usage.input_tokens": 100,
+                            "gen_ai.usage.output_tokens": 20, "github.copilot.nano_aiu": 2e9}},
+            {"type": "span", "name": "execute_tool bash", "startTime": [12, 0], "endTime": [12, 500000000],
+             "status": {"code": 2},
+             "attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.conversation.id": MAIN,
+                            "gen_ai.tool.name": "bash"}},
+            {"type": "metric", "name": "ignored"},
+        ]
+        otel = Path(self.tmp.name) / "copilot-otel.jsonl"
+        otel.write_text("\n".join(json.dumps(x) for x in spans), encoding="utf-8")
+        env = Path(self.tmp.name) / ".env"
+        env.write_text("HARNESS_TELEMETRY=1\n")
+        summary = telemetry_summary.build_summary(log, env, gh_user=lambda: "u")
+        o = summary["cards"][0]["otel"]
+        self.assertEqual((o["total_tokens"], o["ai_credits"], o["llm_calls"]), (120, 2.0, 1))
+        self.assertEqual((o["tool_calls"], o["tool_errors"], o["tool_duration_ms"]), (1, 1, 500))
+        out = Path(self.tmp.name) / "session-metrics.json"
+        telemetry_summary.write_collective(summary, out)
+        self.assertEqual(json.loads(out.read_text())["sessions"][MAIN]["otel"]["total_tokens"], 120)
+
+    def test_subagent_events_logged_under_throwaway_session_do_not_create_second_card(self):
+        log = Path(self.tmp.name) / "hooks.jsonl"
+        rows = [
+            row("sessionStart", 0, payload={"initialPrompt": "implement PROJ-5"}),
+            row("preToolUse", 1, session_id="mid", agent_id="mid", payload={"parentAgentId": MAIN}),
+            row("subagentStop", 1.5, session_id="mid", agent_id="mid", agent_name="story",
+                payload={"parentAgentId": MAIN}),
+            row("subagentStart", 2, session_id="throwaway", agent_id="sub", agent_name="intake",
+                payload={"parentAgentId": "mid"}),
+            row("subagentStop", 5, session_id="throwaway", agent_id="sub", agent_name="intake",
+                payload={"parentAgentId": "mid"}),
+        ]
+        log.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        summary = telemetry_summary.build_summary(log, Path(self.tmp.name) / ".env", gh_user=lambda: "u")
+        self.assertEqual([c["session_id"] for c in summary["cards"]], [MAIN])
+        self.assertEqual(summary["cards"][0]["subagent_breakdown"][0]["agent_name"], "intake")
+
+    def test_card_without_otel_data_is_null(self):
+        log = Path(self.tmp.name) / "hooks.jsonl"
+        log.write_text(json.dumps(row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"})), encoding="utf-8")
+        summary = telemetry_summary.build_summary(log, Path(self.tmp.name) / ".env", gh_user=lambda: "u")
+        self.assertIsNone(summary["cards"][0]["otel"])
+
+
+class SkillBreakdownTests(unittest.TestCase):
+    def test_skill_calls_are_counted_and_timed_to_next_boundary(self):
+        def ev(name, ms, **kw):
+            return {"event": name, "_ms": ms, **kw}
+
+        def skill(ms, name):
+            return ev("preToolUse", ms, tool_name="skill", raw_payload={"toolArgs": {"skill": name}})
+
+        events = [skill(1000, "plan-story"), ev("subagentStart", 6000), skill(9000, "code-review"),
+                  ev("agentStop", 12000), skill(13000, "plan-story")]
+        result = telemetry_summary.skill_breakdown(events, 20000, [e["_ms"] for e in events])
+        self.assertEqual(result["plan-story"]["runs"], 2)
+        self.assertEqual(result["plan-story"]["duration_ms"], 5000 + 7000)
+        self.assertEqual(result["code-review"]["duration_ms"], 3000)
+
+
+class SessionStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.logs = Path(self.tmp.name) / "logs"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def entry(self, event, session_id, agent_id=None, parent=None, **extra):
+        payload = {"timestamp": T0}
+        if parent:
+            payload["parentAgentId"] = parent
+        return {"event": event, "session_id": session_id, "agent_id": agent_id, "raw_payload": payload, **extra}
+
+    def test_subagent_events_land_in_root_session_dir_and_session_end_moves_it(self):
+        store = session_store
+        store.append_event(self.logs, self.entry("sessionStart", "root"))
+        store.append_event(self.logs, self.entry("preToolUse", "mid", "mid", parent="root"))
+        store.append_event(self.logs, self.entry("subagentStart", "throwaway", "sub", parent="mid"))
+        self.assertEqual([p.parent.name for p in store.session_files(self.logs, "hooks.jsonl")], ["root"])
+        self.assertEqual(len((self.logs / "active" / "root" / "hooks.jsonl").read_text().splitlines()), 3)
+        self.assertFalse((self.logs / "active" / "throwaway").exists())
+
+        store.append_event(self.logs, self.entry("sessionEnd", "root"))
+        store.complete_session(self.logs, "root")
+        self.assertFalse((self.logs / "active" / "root").exists())
+        self.assertTrue((self.logs / "completed" / "root" / "hooks.jsonl").exists())
+        self.assertEqual(store.session_state(self.logs, "root"), "completed")
+
+    def test_new_event_reopens_completed_session(self):
+        store = session_store
+        store.append_event(self.logs, self.entry("sessionStart", "root"))
+        store.complete_session(self.logs, "root")
+        store.append_event(self.logs, self.entry("userPromptSubmitted", "root"))
+        self.assertEqual(store.session_state(self.logs, "root"), "active")
+        self.assertFalse((self.logs / "completed" / "root").exists())
+
+    def test_events_without_any_id_are_unassigned_and_never_completed(self):
+        store = session_store
+        store.append_event(self.logs, self.entry("sessionEnd", None))
+        self.assertEqual(store.session_files(self.logs, "hooks.jsonl"), [])
+        self.assertIsNone(store.complete_session(self.logs, "_unassigned"))
+
+    def test_otel_spool_is_split_by_session_incrementally(self):
+        store = session_store
+        store.append_event(self.logs, self.entry("subagentStart", "x", "sub", parent="root"))
+        spool = self.logs / "otel-spool"
+        spool.mkdir(parents=True)
+
+        def span(cid):
+            return json.dumps({"type": "span", "attributes": {"gen_ai.conversation.id": cid}})
+
+        (spool / "a.jsonl").write_text("\n".join([span("root"), span("sub"), json.dumps({"type": "metric"}), span("other")]) + "\n" + span("root"))
+        self.assertEqual(store.sync_otel(self.logs), 3)  # partial trailing line is held back
+        with (spool / "a.jsonl").open("a") as handle:
+            handle.write("\n")
+        self.assertEqual(store.sync_otel(self.logs), 1)
+        self.assertEqual(store.sync_otel(self.logs), 0)  # idempotent
+        self.assertEqual(len((self.logs / "active" / "root" / "otel.jsonl").read_text().splitlines()), 3)
+        self.assertEqual(len((self.logs / "active" / "other" / "otel.jsonl").read_text().splitlines()), 1)
+
+    def test_migrate_legacy_splits_and_completes_ended_sessions(self):
+        store = session_store
+        self.logs.mkdir()
+        rows = [
+            self.entry("sessionStart", "done"), self.entry("sessionEnd", "done"),
+            self.entry("sessionStart", "live"),
+            self.entry("subagentStart", "t", "sub", parent="live"),
+        ]
+        (self.logs / "copilot-hooks.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        self.assertEqual(store.migrate_legacy(self.logs), {"events": 4, "sessions": 2})
+        self.assertEqual(store.session_state(self.logs, "done"), "completed")
+        self.assertEqual(store.session_state(self.logs, "live"), "active")
+        self.assertFalse((self.logs / "copilot-hooks.jsonl").exists())
+
+    def test_summary_reads_active_and_completed_sessions(self):
+        store = session_store
+        env = Path(self.tmp.name) / ".env"
+        env.write_text("HARNESS_TELEMETRY=1\n")
+        for sid, done in (("s-done", True), ("s-live", False)):
+            store.append_event(self.logs, row("sessionStart", 0, session_id=sid, payload={"initialPrompt": "PROJ-1"}))
+            if done:
+                store.complete_session(self.logs, sid)
+        cards = telemetry_summary.build_summary(self.logs / "copilot-hooks.jsonl", env, lambda: "u", now_ms=T0 + 1000)["cards"]
+        self.assertEqual({c["session_id"]: c["log_state"] for c in cards}, {"s-done": "completed", "s-live": "active"})
 
 
 if __name__ == "__main__":

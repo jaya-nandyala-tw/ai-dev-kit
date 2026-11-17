@@ -160,6 +160,13 @@ export type SpecFilePreview = {
   diff: DiffResult;
 };
 
+export type TelemetrySkill = {
+  skill_name: string;
+  runs: number;
+  duration_mins: number;
+  duration_ms: number;
+};
+
 export type TelemetrySubagent = {
   agent_name: string;
   runs: number;
@@ -169,7 +176,25 @@ export type TelemetrySubagent = {
 
 export type TelemetryStage = "intake" | "planning" | "implementation" | "review" | "pr" | "unknown";
 
+export type TelemetryOtel = {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_tokens: number;
+  ai_credits: number;
+  llm_calls: number;
+  llm_duration_ms: number;
+  tool_calls: number;
+  tool_errors: number;
+  tool_duration_ms: number;
+  agent_invocations: number;
+  models: { model: string; calls: number; input_tokens: number; output_tokens: number }[];
+  tools: { tool: string; calls: number; errors: number; duration_ms: number }[];
+};
+
 export type TelemetryCard = {
+  otel: TelemetryOtel | null;
   stage: TelemetryStage;
   session_id: string;
   user_id: string;
@@ -178,13 +203,15 @@ export type TelemetryCard = {
   story_prompt: string;
   prompt_count: number;
   prompt_history: { timestamp_ist: string; prompt: string }[];
-  status: "completed" | "in-progress";
+  status: "completed" | "in-progress" | "idle";
   session_start_ist: string;
   session_end_ist: string;
   session_duration_mins: number;
   session_duration_ms: number;
   subagent_count: number;
   subagent_breakdown: TelemetrySubagent[];
+  skill_count: number;
+  skill_breakdown: TelemetrySkill[];
   manual_review_mins: number;
   manual_review_ms: number;
   retry_count: number | null;

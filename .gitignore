@@ -42,6 +42,13 @@ Thumbs.db
 *.log
 logs.txt
 logs/sessions/
+logs/active/
+logs/completed/
+logs/otel-spool/
+logs/.*
+logs/*.migrated
+logs/*.jsonl
+logs/*.json
 
 # Scratch space — personal drafts, recording scripts, etc. Never committed.
 playground/

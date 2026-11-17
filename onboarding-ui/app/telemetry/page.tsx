@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { fetchTelemetry } from "@/lib/apiClient";
-import type { TelemetryCard, TelemetryStage, TelemetrySummary } from "@/types";
+import type { TelemetryCard, TelemetryOtel, TelemetryStage, TelemetrySummary } from "@/types";
 
 const REFRESH_MS = 30_000;
 
@@ -20,13 +20,16 @@ const STAGE_LABELS: Record<TelemetryStage, string> = {
   pr: "PR created",
   unknown: "Unknown",
 };
+// The sub-agents the story agent is expected to call, in order; the breakdown always shows these.
 const EXECUTION_STAGES = [
   { label: "Intake", agents: ["intake"] },
-  { label: "Planning", agents: ["plan", "plan-story"] },
   { label: "Implementation", agents: ["implement"] },
-  { label: "Review", agents: ["verify", "review", "code-review", "security-review"] },
-  { label: "PR", agents: ["git", "pr-manager"] },
+  { label: "Verify", agents: ["verify"] },
+  { label: "Git", agents: ["git"] },
 ];
+
+// Skills run inside the calling agent's session, so their time is an estimate.
+const EXPECTED_SKILLS = ["plan-story", "code-review"];
 
 function formatDuration(milliseconds: number): string {
   const totalSeconds = Math.max(0, Math.floor(milliseconds / 1000));
@@ -188,19 +191,31 @@ function FlagBanner({ summary }: { summary: TelemetrySummary }) {
 function StoryCard({ card }: { card: TelemetryCard }) {
   const [showPromptHistory, setShowPromptHistory] = useState(false);
   const inProgress = card.status === "in-progress";
-  const statusColor = inProgress ? "var(--warn)" : "var(--ok)";
+  const idle = card.status === "idle";
+  const statusColor = idle ? "var(--muted)" : inProgress ? "var(--warn)" : "var(--ok)";
   const overallDuration = card.session_duration_ms;
-  const stageExecutions = EXECUTION_STAGES.map((stage) => {
-    const agents = card.subagent_breakdown.filter((agent) => stage.agents.includes(agent.agent_name.toLowerCase()));
+  // code-review normally runs as a skill; show it as an agent step only when it ran as a sub-agent.
+  const codeReviewAgent = card.subagent_breakdown.some((agent) => agent.agent_name.toLowerCase() === "code-review");
+  const agentStages = codeReviewAgent
+    ? [...EXECUTION_STAGES.slice(0, 2), { label: "Code review", agents: ["code-review"] }, ...EXECUTION_STAGES.slice(2)]
+    : EXECUTION_STAGES;
+  const skillRows = [
+    ...EXPECTED_SKILLS.map(
+      (name) => card.skill_breakdown.find((skill) => skill.skill_name === name) ?? { skill_name: name, runs: 0, duration_ms: 0, duration_mins: 0 },
+    ),
+    ...card.skill_breakdown.filter((skill) => !EXPECTED_SKILLS.includes(skill.skill_name)),
+  ];
+  const stageExecutions = agentStages.map((stage) => {
+    const ran = card.subagent_breakdown.filter((agent) => stage.agents.includes(agent.agent_name.toLowerCase()));
     return {
       label: stage.label,
-      duration_ms: agents.reduce((total, agent) => total + agent.duration_ms, 0),
-      runs: agents.reduce((total, agent) => total + agent.runs, 0),
+      agents: stage.agents.map(
+        (name) => ran.find((agent) => agent.agent_name.toLowerCase() === name) ?? { agent_name: name, runs: 0, duration_ms: 0, duration_mins: 0 },
+      ),
+      ranCount: ran.length,
+      duration_ms: ran.reduce((total, agent) => total + agent.duration_ms, 0),
     };
   });
-  const otherExecutions = card.subagent_breakdown
-    .filter((agent) => !EXECUTION_STAGES.some((stage) => stage.agents.includes(agent.agent_name.toLowerCase())))
-    .map((agent) => ({ label: agent.agent_name, duration_ms: agent.duration_ms, runs: agent.runs }));
 
   return (
     <article className="panel-flat p-5 sm:p-6 space-y-5">
@@ -228,6 +243,7 @@ function StoryCard({ card }: { card: TelemetryCard }) {
       <dl className="grid min-w-0 flex-1 grid-cols-2 gap-x-4 gap-y-5 sm:gap-x-6">
         <Metric label="Manual review" value={formatDuration(card.manual_review_ms)} />
         <Metric label="Sub-agents" value={String(card.subagent_count)} />
+        <Metric label="Skills" value={String(card.skill_count)} />
         <Metric label="Session start" value={formatSessionDate(card.session_start_ist)} small />
         <Metric label="Session end" value={formatSessionDate(card.session_end_ist)} small />
         <div className="min-w-0">
@@ -235,7 +251,15 @@ function StoryCard({ card }: { card: TelemetryCard }) {
           <dd>
             <span className="badge" style={{ color: statusColor, borderColor: statusColor }}>
               <span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ background: statusColor }} />
-              {inProgress ? "In progress" : "Completed"}
+              {idle ? "Idle" : inProgress ? "In progress" : "Completed"}
+            </span>
+          </dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-sm text-[var(--muted)] mb-2">Current phase</dt>
+          <dd>
+            <span className="badge" style={{ color: "var(--accent)", borderColor: "var(--accent)" }}>
+              {STAGE_LABELS[card.stage]}
             </span>
           </dd>
         </div>
@@ -262,36 +286,73 @@ function StoryCard({ card }: { card: TelemetryCard }) {
 
       <section>
         <h3 className="text-base sm:text-lg font-bold mb-4">Agent execution breakdown</h3>
-          <ul className="grid grid-cols-2 gap-x-5 gap-y-4">
-            {[...stageExecutions, ...otherExecutions].map((agent) => {
-              const width = overallDuration > 0 ? Math.min((agent.duration_ms / overallDuration) * 100, 100) : 0;
+          <ul className="grid grid-cols-1 gap-x-5 gap-y-5 sm:grid-cols-2">
+            {stageExecutions.map((stage) => {
+              const width = overallDuration > 0 ? Math.min((stage.duration_ms / overallDuration) * 100, 100) : 0;
               return (
-                <li key={agent.label}>
+                <li key={stage.label}>
                   <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 mb-2">
-                    <span className={`text-sm font-semibold ${agent.runs === 0 ? "text-[var(--muted)]" : ""}`}>{agent.label}</span>
-                    <span className="mono text-xs text-[var(--muted)]">
-                      {formatDuration(agent.duration_ms)}
-                      {agent.runs > 1 && <span className="text-xs"> · {agent.runs} runs</span>}
-                    </span>
+                    <span className={`text-sm font-semibold ${stage.ranCount === 0 ? "text-[var(--muted)]" : ""}`}>{stage.label}</span>
+                    <span className="mono text-xs text-[var(--muted)]">{formatDuration(stage.duration_ms)}</span>
                   </div>
                   <div className="h-2.5 w-full overflow-hidden rounded-full" style={{ background: "var(--border)" }}>
                     <div
                       className="h-full rounded-full transition-all"
                       style={{ width: `${width}%`, background: "var(--ok)" }}
                       role="meter"
-                      aria-label={`${agent.label} execution time`}
+                      aria-label={`${stage.label} execution time`}
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={width}
-                      aria-valuetext={`${formatDuration(agent.duration_ms)} of ${formatDuration(overallDuration)} overall execution`}
+                      aria-valuetext={`${formatDuration(stage.duration_ms)} of ${formatDuration(overallDuration)} overall execution`}
                     />
                   </div>
-                  {agent.runs === 0 && <p className="mt-1 text-[10px] text-[var(--muted)]">No execution recorded</p>}
+                  <ul className="mt-2 space-y-1">
+                    {stage.agents.map((agent) => (
+                      <li key={agent.agent_name} className={`flex items-baseline justify-between gap-2 text-xs ${agent.runs === 0 ? "text-[var(--muted-soft)]" : "text-[var(--muted)]"}`}>
+                        <span className="mono truncate">{agent.agent_name}{agent.runs > 1 ? ` · ${agent.runs} runs` : ""}</span>
+                        <span className="mono">{agent.runs === 0 ? "Not called" : formatDuration(agent.duration_ms)}</span>
+                      </li>
+                    ))}
+                  </ul>
                 </li>
               );
             })}
           </ul>
       </section>
+
+      <section>
+        <h3 className="text-base sm:text-lg font-bold mb-1">Skill execution breakdown</h3>
+        <p className="text-xs text-[var(--muted)] mb-4">Skills run inside the calling agent, so times are estimates.</p>
+        <ul className="grid grid-cols-1 gap-x-5 gap-y-5 sm:grid-cols-2">
+          {skillRows.map((skill) => {
+            const width = overallDuration > 0 ? Math.min((skill.duration_ms / overallDuration) * 100, 100) : 0;
+            return (
+              <li key={skill.skill_name}>
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 mb-2">
+                  <span className={`mono text-sm font-semibold ${skill.runs === 0 ? "text-[var(--muted)]" : ""}`}>
+                    {skill.skill_name}{skill.runs > 1 ? ` · ${skill.runs} runs` : ""}
+                  </span>
+                  <span className="mono text-xs text-[var(--muted)]">{skill.runs === 0 ? "Not called" : `~${formatDuration(skill.duration_ms)}`}</span>
+                </div>
+                <div className="h-2.5 w-full overflow-hidden rounded-full" style={{ background: "var(--border)" }}>
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{ width: `${width}%`, background: "var(--accent)" }}
+                    role="meter"
+                    aria-label={`${skill.skill_name} estimated time`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={width}
+                  />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+
+      <NativeMetrics otel={card.otel} />
 
       <p className="mono text-[10px] text-[var(--muted-soft)] truncate" title={card.session_id}>
         Session ID: {card.session_id}
@@ -389,6 +450,49 @@ function CalendarMetric({ label, value, compact = false }: { label: string; valu
         {value}
       </div>
     </div>
+  );
+}
+
+function NativeMetrics({ otel }: { otel: TelemetryOtel | null }) {
+  return (
+    <section>
+      <div className="border-t border-[var(--border-soft)] mb-4" />
+      <h3 className="text-base sm:text-lg font-bold mb-4">CLI native metrics (OTEL)</h3>
+      {!otel ? (
+        <p className="text-xs text-[var(--muted)]">
+          Not captured — start the CLI with <span className="mono">scripts/copilot-otel.sh</span> to record tokens, AI credits and tool spans.
+        </p>
+      ) : (
+        <>
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-4">
+            <Metric label="Tokens" value={otel.total_tokens.toLocaleString()} small />
+            <Metric label="AI credits" value={String(otel.ai_credits)} small />
+            <Metric label="LLM calls" value={`${otel.llm_calls} · ${formatDuration(otel.llm_duration_ms)}`} small />
+            <Metric label="Tool calls" value={`${otel.tool_calls} (${otel.tool_errors} failed) · ${formatDuration(otel.tool_duration_ms)}`} small />
+            <Metric label="Input" value={otel.input_tokens.toLocaleString()} small />
+            <Metric label="Output" value={otel.output_tokens.toLocaleString()} small />
+            <Metric label="Cache read" value={otel.cache_read_tokens.toLocaleString()} small />
+            <Metric label="Cache write" value={otel.cache_write_tokens.toLocaleString()} small />
+          </dl>
+          <div className="mt-4 grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
+            <ul className="space-y-1">
+              {otel.models.map((m) => (
+                <li key={m.model} className="mono text-xs text-[var(--muted)]">
+                  {m.model}: {m.calls} calls · {(m.input_tokens + m.output_tokens).toLocaleString()} tokens
+                </li>
+              ))}
+            </ul>
+            <ul className="space-y-1">
+              {otel.tools.slice(0, 5).map((t) => (
+                <li key={t.tool} className="mono text-xs text-[var(--muted)]">
+                  {t.tool}: {t.calls}×{t.errors > 0 ? ` (${t.errors} failed)` : ""} · {formatDuration(t.duration_ms)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 

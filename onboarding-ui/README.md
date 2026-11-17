@@ -38,7 +38,7 @@ Open http://localhost:3000.
   API token for `atlassian_client/`.
 - **Telemetry** — one card per user-story agent session (user, story, IST start/end, overall
   execution, sub-agent breakdown, manual review time), computed by
-  `.github/hooks/telemetry_summary.py` from `logs/copilot-hooks.jsonl` and refreshed every 30s.
+  `.github/hooks/telemetry_summary.py` from the per-session logs under `logs/active/` and `logs/completed/` and refreshed every 30s.
   Shows whether `HARNESS_TELEMETRY` is enabled in the repo-root `.env`.
   The overall summary counts unique story keys across sessions; **Completed** counts keys found
   in PR titles or source branches (open, closed, or merged) via `gh` in `config/repos.json` repositories.
