@@ -138,10 +138,11 @@ excluded outright rather than half-genericized.
 
 ## Hook event telemetry (`HARNESS_TELEMETRY`)
 
-Per-session telemetry for story runs: hook events and the Copilot CLI's native OTEL spans are stored
-per session, merged into one card per user story, and shown on the **Telemetry** page of the
-onboarding UI. Python 3.9+ standard library only (plus `gh` and `copilot` on the PATH); no OTEL SDK
-or collector is needed.
+Per-session telemetry for story runs: CLI hook events, local Copilot agent session events, and
+native OTEL spans are combined on the **Telemetry** page of the onboarding UI. Copilot Chat sessions
+are read from `~/.copilot/session-state/` when available and scoped to this repo's workspace.
+Python 3.9+ standard library only (plus `gh` and `copilot` on the PATH); no OTEL SDK or collector is
+needed.
 
 ### Enable and run
 
@@ -150,7 +151,24 @@ or collector is needed.
 2. Start the CLI with `scripts/copilot-otel.sh`. It starts the `story` agent by default (`--agent <name>`
    overrides it), passes other args through to `copilot`, and, when the flag is `1`, makes the CLI
    write native OTEL spans to `logs/otel-spool/`.
-3. View results with `python3 .github/hooks/telemetry_summary.py` (add `--json` for JSON)
+3. Copilot Chat session events are picked up automatically from `~/.copilot/session-state/` when
+   `HARNESS_TELEMETRY=1`. This local source includes prompt text and usage metadata, so the Telemetry
+   page can show a Chat card without enabling OTel content capture. For OTel spans instead, create
+   `logs/otel-spool/` and add these settings to VS Code's user `settings.json`. Replace the output
+   path with the absolute path to this checkout:
+
+   ```json
+   {
+     "github.copilot.chat.otel.enabled": true,
+     "github.copilot.chat.otel.exporterType": "file",
+     "github.copilot.chat.otel.outfile": "/absolute/path/to/ai-dev-kit/logs/otel-spool/vscode-chat.jsonl",
+     "github.copilot.chat.otel.captureContent": false
+   }
+   ```
+
+   Reload VS Code and start a new Chat agent interaction. The file exporter is optional when local
+   agent session events are available.
+4. View results with `python3 .github/hooks/telemetry_summary.py` (add `--json` for JSON)
    or the `/telemetry` page (refreshes every 30 seconds).
 
 ### How capture works
@@ -166,13 +184,20 @@ or collector is needed.
 - OTEL spans are split from the raw spool into each session's `otel.jsonl`, joined by
   `gen_ai.conversation.id`, whenever a session ends or the summary runs
   (`python3 .github/hooks/session_store.py sync`).
+- Copilot Chat cards also read `~/.copilot/session-state/*/events.jsonl`, limited to sessions whose
+  working directory is this repo and log files modified within the last 30 days. Prompt text is
+  included in the local summary; set `HARNESS_TELEMETRY=0` to stop importing these events.
+- A conversation with `invoke_agent` spans but no hook events appears as an **OTel only** card.
+  Its activity duration, model/token/tool metrics, and ticket key (when present in the Git branch)
+  come from spans. Prompt text, session-end status, stage, sub-agent/skill breakdown, retries, and
+  manual-review time are not inferred. Prompt/content capture remains off by default.
 
 ```
 logs/active/<session-id>/{hooks.jsonl,otel.jsonl}      sessions still running
 logs/completed/<session-id>/{hooks.jsonl,otel.jsonl}   moved here when the session ends
-logs/otel-spool/*.jsonl                                raw CLI OTEL export, one file per CLI process
+logs/otel-spool/*.jsonl                                raw CLI or VS Code Chat OTEL export
                                                        (deleted once fully split and idle for 1 hour)
-logs/session-metrics.json                              collective hook + native metrics, keyed by session id
+logs/session-metrics.json                              local session summary, keyed by session id
 ```
 
 Hook events with no session id (and no sub-agent link to one) are not logged. `logs/` is gitignored because it holds prompt text.
@@ -200,9 +225,8 @@ Hook events with no session id (and no sub-agent link to one) are not logged. `l
   same agent scope; errors are recorded tool-failure events. Sessions without tool events show
   **Not captured**.
 - **Prompts:** count plus a history popup. Cards can be filtered by user, story and stage.
-- **CLI native metrics (OTEL):** tokens (input/output/cache), AI credits, models, LLM calls and latency,
-  and per-tool calls, failures and latency, or **Not captured** if the session was not started via the
-  launcher.
+- **Native usage:** tokens (input/output/cache), models, LLM calls and latency, and per-tool calls,
+  failures and latency. AI credits are shown when the source provides them.
 
 Sessions are associated with ticket keys found in prompts; multiple sessions for the same story remain
 separate cards.

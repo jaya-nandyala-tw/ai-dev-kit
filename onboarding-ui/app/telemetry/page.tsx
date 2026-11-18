@@ -44,7 +44,7 @@ function formatDuration(milliseconds: number): string {
 }
 
 // Not a wizard step — like /context, telemetry is ongoing, so it lives as its own page. Cards are
-// re-derived from logs/active and logs/completed on every poll, so new story sessions appear automatically.
+// re-derived from local hook, OTel, and Copilot session logs on every poll.
 export default function TelemetryPage() {
   const [summary, setSummary] = useState<TelemetrySummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -106,10 +106,9 @@ export default function TelemetryPage() {
     <div className="tele-scope max-w-7xl mx-auto space-y-8 anim-fade-in-up">
       <div>
         <p className="label-micro mb-2">Telemetry</p>
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-3 max-w-2xl">User story sessions.</h1>
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-3 max-w-2xl">Agent sessions.</h1>
         <p className="text-base text-[var(--muted)] max-w-2xl">
-          One card per agent session that worked on a user story, computed from{" "}
-          <code className="mono text-xs">logs/active</code> and <code className="mono text-xs">logs/completed</code>. Refreshes every {REFRESH_MS / 1000}s.
+          Story cards combine CLI hook events, Copilot Chat session logs and OTel spans for this repository. Refreshes every {REFRESH_MS / 1000}s.
         </p>
       </div>
 
@@ -250,6 +249,8 @@ function FlagBanner({ summary }: { summary: TelemetrySummary }) {
 
 function StoryCard({ card }: { card: TelemetryCard }) {
   const [showPromptHistory, setShowPromptHistory] = useState(false);
+  const otelOnly = card.source === "otel-only";
+  const hookDetailsUnavailable = card.source !== "hook-events";
   const inProgress = card.status === "in-progress";
   const idle = card.status === "idle";
   const statusColor = idle ? "var(--muted)" : inProgress ? "var(--warn)" : "var(--ok)";
@@ -290,6 +291,11 @@ function StoryCard({ card }: { card: TelemetryCard }) {
                 {key}
               </span>
             ))}
+            {hookDetailsUnavailable && (
+              <span className="badge text-[var(--muted)]" style={{ background: "var(--t-card)" }}>
+                {otelOnly ? "OTel only" : "Copilot Chat"}
+              </span>
+            )}
             <span className="badge" style={{ color: statusColor, borderColor: statusColor, background: "var(--t-card)" }}>
               <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: statusColor }} />
               {idle ? "Idle" : inProgress ? "In progress" : "Completed"}
@@ -315,41 +321,54 @@ function StoryCard({ card }: { card: TelemetryCard }) {
             <circle cx="95" cy="55" r="42" stroke="#f5b83d" strokeWidth="10" />
             <circle cx="95" cy="55" r="22" stroke="#fff" strokeWidth="10" />
           </svg>
-          <p className="relative text-xs font-medium uppercase tracking-widest opacity-80">Overall execution</p>
+          <p className="relative text-xs font-medium uppercase tracking-widest opacity-80">
+            {hookDetailsUnavailable ? "Observed agent activity" : "Overall execution"}
+          </p>
           <p className="tele-serif relative mt-2 whitespace-nowrap text-3xl font-bold leading-none sm:text-4xl">
             {formatDuration(card.session_duration_ms)}
           </p>
-          <p className="relative mt-3 text-xs opacity-80">Active time, idle gaps excluded</p>
+          <p className="relative mt-3 text-xs opacity-80">
+            {otelOnly ? "Sum of invocation spans; not full conversation duration" : "Active time, idle gaps excluded"}
+          </p>
         </div>
       </header>
 
       <div className="space-y-6 p-5 sm:p-7">
         <section className="tele-soft-panel px-4 pb-5 pt-8 sm:px-6" aria-label="Session metrics">
           <dl className="grid grid-cols-2 gap-x-4 gap-y-8 sm:grid-cols-3 lg:grid-cols-6">
-            <Kpi label="Manual review" value={formatDuration(card.manual_review_ms)} color="#e8563f" glyph="M" />
-            <Kpi label="Sub-agents" value={String(card.subagent_count)} color="#6dbbb3" glyph="A" />
-            <Kpi label="Skills" value={String(card.skill_count)} color="#f5b83d" glyph="S" />
+            <Kpi label="Manual review" value={hookDetailsUnavailable ? "–" : formatDuration(card.manual_review_ms)} hint={hookDetailsUnavailable ? "Not captured" : undefined} color="#e8563f" glyph="M" />
+            <Kpi label="Sub-agents" value={hookDetailsUnavailable ? "–" : String(card.subagent_count)} hint={hookDetailsUnavailable ? "Not captured" : undefined} color="#6dbbb3" glyph="A" />
+            <Kpi label="Skills" value={hookDetailsUnavailable ? "–" : String(card.skill_count)} hint={hookDetailsUnavailable ? "Not captured" : undefined} color="#f5b83d" glyph="S" />
             <Kpi label="Retries" value={card.retry_count === null ? "–" : String(card.retry_count)} hint={card.retry_count === null ? "Not captured" : undefined} color="#5b7fd6" glyph="R" />
             <Kpi label="Errors" value={card.error_count === null ? "–" : String(card.error_count)} hint={card.error_count === null ? "Not captured" : undefined} color="#c4383d" glyph="E" tone={card.error_count ? "danger" : undefined} />
-            <Kpi label="Prompts" value={String(card.prompt_count)} color="#b0764f" glyph="P">
-              <button
-                type="button"
-                onClick={() => setShowPromptHistory(true)}
-                className="mt-1 text-xs underline underline-offset-4 text-[var(--muted)] hover:text-[var(--text)]"
-                aria-label={`View history of ${card.prompt_count} prompts`}
-              >
-                View history
-              </button>
+            <Kpi label={otelOnly ? "Agent invocations" : "Prompts"} value={String(card.prompt_count)} color="#b0764f" glyph="P">
+              {!otelOnly && (
+                <button
+                  type="button"
+                  onClick={() => setShowPromptHistory(true)}
+                  className="mt-1 text-xs underline underline-offset-4 text-[var(--muted)] hover:text-[var(--text)]"
+                  aria-label={`View history of ${card.prompt_count} prompts`}
+                >
+                  View history
+                </button>
+              )}
             </Kpi>
           </dl>
         </section>
 
-        <div className="grid gap-8 lg:grid-cols-2">
+        {hookDetailsUnavailable ? (
+          <p className="text-sm text-[var(--muted)]">
+            {otelOnly
+              ? "Prompt text, session-end events, stage, sub-agent, skill, retry, and manual-review details are not part of this OTel-only record."
+              : "Stage, sub-agent, skill, retry, and manual-review details are not part of the local Copilot Chat session log."}
+          </p>
+        ) : <div className="grid gap-8 lg:grid-cols-2">
           <section aria-label="Agent execution breakdown">
             <h3 className="tele-serif mb-4 text-xl font-bold">Sub-agents</h3>
             <ul className="space-y-3">
               {stageExecutions.map((stage, index) => {
                 const done = stage.ranCount > 0;
+                const hasDuration = stage.duration_ms > 0;
                 const percent = share(stage.duration_ms);
                 return (
                   <li key={stage.label} className="tele-row p-3.5">
@@ -367,9 +386,11 @@ function StoryCard({ card }: { card: TelemetryCard }) {
                       </div>
                       <div className="text-right">
                         <p className={`mono text-sm font-bold ${done ? "" : "text-[var(--muted-soft)]"}`}>
-                          {done ? formatDuration(stage.duration_ms) : "Not called"}
+                          {done ? hasDuration ? formatDuration(stage.duration_ms) : "Observed" : "Not called"}
                         </p>
-                        {done && <p className="text-[11px] text-[var(--muted)]">{percent}% of session</p>}
+                        {done && <p className="text-[11px] text-[var(--muted)]">
+                          {hasDuration ? `${percent}% of session` : "Duration unavailable"}
+                        </p>}
                       </div>
                     </div>
                     <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--border-soft)" }}>
@@ -429,9 +450,9 @@ function StoryCard({ card }: { card: TelemetryCard }) {
               })}
             </ul>
           </section>
-        </div>
+        </div>}
 
-        <NativeMetrics otel={card.otel} />
+        <NativeMetrics otel={card.otel} source={card.source} />
 
         <p className="mono truncate text-[10px] text-[var(--muted-soft)]" title={card.session_id}>
           Session ID: {card.session_id}
@@ -552,25 +573,28 @@ function Kpi({
   );
 }
 
-function NativeMetrics({ otel }: { otel: TelemetryOtel | null }) {
+function NativeMetrics({ otel, source }: { otel: TelemetryOtel | null; source: TelemetryCard["source"] }) {
+  const isOtelOnly = source === "otel-only";
   return (
     <details className="tele-hero">
       <summary className="relative flex cursor-pointer flex-wrap items-center justify-between gap-2 px-5 py-4">
-        <span className="tele-serif text-lg font-bold">CLI native metrics (OTEL)</span>
+        <span className="tele-serif text-lg font-bold">
+          {isOtelOnly ? "Copilot Chat native metrics (OTEL)" : "Copilot Chat usage"}
+        </span>
         <span className="mono text-xs opacity-90">
-          {otel ? `${otel.total_tokens.toLocaleString()} tokens · ${otel.ai_credits} credits` : "Not captured"}
+          {otel ? `${otel.total_tokens.toLocaleString()} tokens · ${otel.ai_credits === null ? "AI credits unavailable" : `${otel.ai_credits} credits`}` : "Not captured"}
         </span>
       </summary>
       <div className="relative bg-[var(--t-card)] p-5 text-[var(--text)]">
       {!otel ? (
         <p className="text-xs text-[var(--muted)]">
-          Not captured — start the CLI with <span className="mono">scripts/copilot-otel.sh</span> to record tokens, AI credits and tool spans.
+          Not captured — enable the VS Code Copilot Chat OTel exporter or start the CLI with <span className="mono">scripts/copilot-otel.sh</span>.
         </p>
       ) : (
         <>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-4">
             <Metric label="Tokens" value={otel.total_tokens.toLocaleString()} small />
-            <Metric label="AI credits" value={String(otel.ai_credits)} small />
+            <Metric label="AI credits" value={otel.ai_credits === null ? "Not available" : String(otel.ai_credits)} small />
             <Metric label="LLM calls" value={`${otel.llm_calls} · ${formatDuration(otel.llm_duration_ms)}`} small />
             <Metric label="Tool calls" value={`${otel.tool_calls} (${otel.tool_errors} failed) · ${formatDuration(otel.tool_duration_ms)}`} small />
             <Metric label="Input" value={otel.input_tokens.toLocaleString()} small />

@@ -182,7 +182,7 @@ export type TelemetryOtel = {
   cache_read_tokens: number;
   cache_write_tokens: number;
   total_tokens: number;
-  ai_credits: number;
+  ai_credits: number | null;
   llm_calls: number;
   llm_duration_ms: number;
   tool_calls: number;
@@ -194,6 +194,7 @@ export type TelemetryOtel = {
 };
 
 export type TelemetryCard = {
+  source: "hook-events" | "otel-only" | "copilot-chat";
   otel: TelemetryOtel | null;
   stage: TelemetryStage;
   session_id: string;

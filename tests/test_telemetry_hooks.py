@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -375,10 +376,13 @@ class TelemetrySummaryTests(unittest.TestCase):
             row("sessionEnd", 60),
         ])
         spans = [
+            {"type": "span", "name": "invoke_agent", "startTime": [10, 0], "endTime": [20, 0],
+             "attributes": {"gen_ai.operation.name": "invoke_agent", "gen_ai.conversation.id": MAIN,
+                            "github.copilot.nano_aiu": 2e9}},
             {"type": "span", "name": "chat m", "startTime": [10, 0], "endTime": [12, 0], "status": {"code": 0},
              "attributes": {"gen_ai.operation.name": "chat", "gen_ai.conversation.id": MAIN,
                             "gen_ai.request.model": "m", "gen_ai.usage.input_tokens": 100,
-                            "gen_ai.usage.output_tokens": 20, "github.copilot.nano_aiu": 2e9}},
+                            "gen_ai.usage.output_tokens": 20}},
             {"type": "span", "name": "execute_tool bash", "startTime": [12, 0], "endTime": [12, 500000000],
              "status": {"code": 2},
              "attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.conversation.id": MAIN,
@@ -390,6 +394,8 @@ class TelemetrySummaryTests(unittest.TestCase):
         env = Path(self.tmp.name) / ".env"
         env.write_text("HARNESS_TELEMETRY=1\n")
         summary = telemetry_summary.build_summary(log, env, gh_user=lambda: "u")
+        self.assertEqual(len(summary["cards"]), 1)
+        self.assertEqual(summary["cards"][0]["source"], "hook-events")
         o = summary["cards"][0]["otel"]
         self.assertEqual((o["total_tokens"], o["ai_credits"], o["llm_calls"]), (120, 2.0, 1))
         self.assertEqual((o["tool_calls"], o["tool_errors"], o["tool_duration_ms"]), (1, 1, 500))
@@ -419,6 +425,229 @@ class TelemetrySummaryTests(unittest.TestCase):
         write_logs(log, [row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"})])
         summary = telemetry_summary.build_summary(log, Path(self.tmp.name) / ".env", gh_user=lambda: "u")
         self.assertIsNone(summary["cards"][0]["otel"])
+
+    def test_otel_only_chat_span_creates_limited_card(self):
+        log = Path(self.tmp.name) / "logs"
+        spool = log / "otel-spool"
+        spool.mkdir(parents=True)
+
+        def span(operation, start_offset, end_offset, attributes):
+            return json.dumps({
+                "spanId": f"{operation}-{start_offset}",
+                "traceId": "chat-trace",
+                "startTime": T0 + start_offset * 1000,
+                "endTime": T0 + end_offset * 1000,
+                "attributes": {"gen_ai.operation.name": operation, "gen_ai.conversation.id": "chat-session",
+                               **attributes},
+            })
+
+        (spool / "vscode-chat.jsonl").write_text("\n".join([
+            span("invoke_agent", 0, 10, {"github.copilot.git.branch": "feature/PROJ-77-chat"}),
+            span("chat", 1, 8, {
+                "gen_ai.request.model": "gpt-x",
+                "gen_ai.usage.input_tokens": 30,
+                "gen_ai.usage.output_tokens": 5,
+                "gen_ai.usage.cache_creation.input_tokens": 4,
+            }),
+        ]) + "\n", encoding="utf-8")
+
+        summary = telemetry_summary.build_summary(
+            log, self.env, gh_user=lambda: "octocat", now_ms=T0 + 20_000,
+        )
+        self.assertEqual(len(summary["cards"]), 1)
+        card = summary["cards"][0]
+        self.assertEqual(card["source"], "otel-only")
+        self.assertEqual(card["session_id"], "chat-session")
+        self.assertEqual(card["user_id"], "octocat")
+        self.assertEqual(card["story_keys"], ["PROJ-77"])
+        self.assertIn("prompt content not captured", card["story_prompt"])
+        self.assertEqual(card["prompt_history"], [])
+        self.assertEqual(card["prompt_count"], 1)
+        self.assertEqual(card["session_duration_ms"], 10_000)
+        self.assertEqual(card["otel"]["total_tokens"], 35)
+        self.assertEqual(card["otel"]["cache_write_tokens"], 4)
+        self.assertEqual(card["otel"]["llm_duration_ms"], 7_000)
+        self.assertIsNone(card["otel"]["ai_credits"])
+        self.assertIsNone(card["retry_count"])
+        self.assertIsNone(card["error_count"])
+
+    def test_copilot_chat_session_events_create_repo_scoped_card(self):
+        state = Path(self.tmp.name) / "copilot-state"
+        session_id = "chat-session"
+        event_dir = state / session_id
+        event_dir.mkdir(parents=True)
+
+        def ev(event_type, offset, data):
+            timestamp = datetime.fromtimestamp((T0 + offset * 1000) / 1000, timezone.utc).isoformat()
+            return json.dumps({"type": event_type, "timestamp": timestamp, "data": data})
+
+        events = [
+            ev("session.start", 0, {
+                "sessionId": session_id,
+                "context": {"cwd": self.tmp.name, "branch": "feature/PROJ-22"},
+            }),
+            ev("user.message", 0.1, {"content": "Please implement PROJ-22"}),
+            ev("session.usage_record", 0.8, {"usage": {
+                "model": "gpt-x",
+                "responseModel": "gpt-x",
+                "inputTokens": 40,
+                "outputTokens": 8,
+                "cacheReadTokens": 3,
+                "cacheWriteTokens": 2,
+                "duration": 1200,
+                "copilotUsage": {"totalNanoAiu": 2_000_000_000},
+                "accounting": {"usageId": "usage-1"},
+            }}),
+            ev("tool.execution_start", 1, {"toolCallId": "tool-1", "toolName": "edit"}),
+            ev("tool.execution_complete", 2, {"toolCallId": "tool-1", "success": False}),
+            ev("assistant.message", 3, {"content": "Done"}),
+        ]
+        (event_dir / "events.jsonl").write_text("\n".join(events) + "\n", encoding="utf-8")
+        outside = state / "other-session"
+        outside.mkdir()
+        (outside / "events.jsonl").write_text(
+            ev("session.start", 0, {"sessionId": "other-session", "context": {"cwd": "/tmp/other"}})
+            + "\n" + ev("user.message", 1, {"content": "PROJ-99 unrelated"}), encoding="utf-8",
+        )
+
+        summary = telemetry_summary.build_summary(
+            Path(self.tmp.name) / "logs",
+            Path(self.tmp.name) / ".env",
+            gh_user=lambda: "octocat",
+            now_ms=T0 + 5000,
+            copilot_state_dir=state,
+        )
+        self.assertEqual(len(summary["cards"]), 1)
+        card = summary["cards"][0]
+        self.assertEqual(card["source"], "copilot-chat")
+        self.assertEqual(card["session_id"], session_id)
+        self.assertEqual(card["story_keys"], ["PROJ-22"])
+        self.assertEqual(card["prompt_count"], 1)
+        self.assertEqual(card["prompt_history"][0]["prompt"], "Please implement PROJ-22")
+        self.assertEqual(card["otel"]["total_tokens"], 48)
+        self.assertEqual(card["otel"]["cache_read_tokens"], 3)
+        self.assertEqual(card["otel"]["cache_write_tokens"], 2)
+        self.assertEqual(card["otel"]["ai_credits"], 2.0)
+        self.assertEqual(card["otel"]["llm_calls"], 1)
+        self.assertEqual(card["otel"]["tool_calls"], 1)
+        self.assertEqual(card["otel"]["tool_errors"], 1)
+        self.assertEqual(card["otel"]["tool_duration_ms"], 1000)
+        self.assertIsNone(card["retry_count"])
+
+    def test_copilot_chat_without_story_key_keeps_matching_hook_metrics(self):
+        rows = [
+            row("sessionStart", 0, payload={"initialPrompt": "What are native metrics?"}),
+            row("userPromptSubmitted", 1, payload={"prompt": "What are native metrics?"}),
+            row("subagentStart", 2, agent_id="git-agent", agent_name="git"),
+            row("preToolUse", 3, tool_name="bash", payload={"toolArgs": {"command": "git status"}}),
+            row("postToolUseFailure", 4, tool_name="bash", payload={"toolArgs": {"command": "git status"}}),
+            row("preToolUse", 5, tool_name="bash", payload={"toolArgs": {"command": "git status"}}),
+            row("postToolUse", 6, tool_name="bash", payload={"toolArgs": {"command": "git status"}}),
+            row("subagentStop", 8, agent_id="git-agent", agent_name="git"),
+            row("agentStop", 10),
+            row("userPromptSubmitted", 20, payload={"prompt": "Thanks"}),
+            row("sessionEnd", 30),
+        ]
+        write_logs(self.log, rows)
+        state = Path(self.tmp.name) / "copilot-state"
+        event_dir = state / MAIN
+        event_dir.mkdir(parents=True)
+        timestamp = datetime.fromtimestamp(T0 / 1000, timezone.utc).isoformat()
+        events = [
+            {"type": "session.start", "timestamp": timestamp,
+             "data": {"sessionId": MAIN, "context": {"cwd": self.tmp.name, "branch": "main"}}},
+            {"type": "user.message", "timestamp": timestamp, "data": {"content": "What are native metrics?"}},
+            {"type": "assistant.message", "timestamp": timestamp, "data": {"content": "Here are the metrics."}},
+        ]
+        (event_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8",
+        )
+
+        summary = telemetry_summary.build_summary(
+            self.log,
+            self.env,
+            gh_user=lambda: "octocat",
+            now_ms=T0 + 50_000,
+            copilot_state_dir=state,
+        )
+
+        self.assertEqual(len(summary["cards"]), 1)
+        card = summary["cards"][0]
+        self.assertEqual(card["source"], "hook-events")
+        self.assertEqual(card["story_keys"], [])
+        self.assertEqual(card["subagent_breakdown"][0]["agent_name"], "git")
+        self.assertEqual(card["retry_count"], 1)
+        self.assertEqual(card["error_count"], 1)
+        self.assertEqual(card["manual_review_ms"], 10_000)
+
+    def test_copilot_chat_usage_enriches_matching_hook_event_card(self):
+        write_logs(self.log, self.story_session())
+        state = Path(self.tmp.name) / "copilot-state"
+        event_dir = state / MAIN
+        event_dir.mkdir(parents=True)
+
+        def ev(event_type, offset, data):
+            timestamp = datetime.fromtimestamp((T0 + offset * 1000) / 1000, timezone.utc).isoformat()
+            return json.dumps({"type": event_type, "timestamp": timestamp, "data": data})
+
+        events = [
+            ev("session.start", 0, {
+                "sessionId": MAIN,
+                "context": {"cwd": self.tmp.name, "branch": "feature/PROJ-33"},
+            }),
+            ev("session.usage_record", 0.8, {"usage": {
+                "responseModel": "gpt-x",
+                "inputTokens": 40,
+                "outputTokens": 8,
+                "copilotUsage": {"totalNanoAiu": 2_000_000_000},
+            }}),
+            ev("subagent.selected", 1, {"agentDisplayName": "git"}),
+            ev("subagent.selected", 2, {"agentDisplayName": "git"}),
+        ]
+        (event_dir / "events.jsonl").write_text("\n".join(events) + "\n", encoding="utf-8")
+
+        summary = telemetry_summary.build_summary(
+            self.log,
+            self.env,
+            gh_user=lambda: "octocat",
+            now_ms=T0 + 5000,
+            copilot_state_dir=state,
+        )
+
+        self.assertEqual(len(summary["cards"]), 1)
+        card = summary["cards"][0]
+        self.assertEqual(card["source"], "hook-events")
+        self.assertEqual(card["otel"]["total_tokens"], 48)
+        self.assertEqual(card["otel"]["ai_credits"], 2.0)
+        git_agent = next(agent for agent in card["subagent_breakdown"] if agent["agent_name"] == "git")
+        self.assertEqual(git_agent["runs"], 2)
+        self.assertEqual(git_agent["duration_ms"], 0)
+        self.assertEqual(card["subagent_count"], 3)
+
+    def test_copilot_chat_session_import_respects_disabled_telemetry_flag(self):
+        state = Path(self.tmp.name) / "copilot-state"
+        event_dir = state / "chat-session"
+        event_dir.mkdir(parents=True)
+        timestamp = datetime.fromtimestamp(T0 / 1000, timezone.utc).isoformat()
+        events = [
+            {"type": "session.start", "timestamp": timestamp,
+             "data": {"sessionId": "chat-session", "context": {"cwd": self.tmp.name}}},
+            {"type": "user.message", "timestamp": timestamp,
+             "data": {"content": "PROJ-22"}},
+        ]
+        (event_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8",
+        )
+        self.env.write_text("HARNESS_TELEMETRY=0\n")
+
+        summary = telemetry_summary.build_summary(
+            Path(self.tmp.name) / "logs",
+            self.env,
+            gh_user=lambda: "octocat",
+            now_ms=T0 + 5000,
+            copilot_state_dir=state,
+        )
+        self.assertEqual(summary["cards"], [])
 
 
 class SkillBreakdownTests(unittest.TestCase):

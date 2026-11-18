@@ -3,7 +3,7 @@
 logs/
   active/<session-id>/{hooks.jsonl,otel.jsonl}      sessions still running
   completed/<session-id>/{hooks.jsonl,otel.jsonl}   moved here on sessionEnd
-  otel-spool/*.jsonl                                raw CLI OTEL export (split by session on sync)
+  otel-spool/*.jsonl                                raw CLI/VS Code OTEL export (split by session)
 
 A session is identified by its root session id. Sub-agents log under their own agent/session ids, so
 parent links (parentAgentId) are recorded in logs/.lineage.jsonl and every event is routed to its root.
@@ -165,8 +165,21 @@ def _spool_expired(path: Path, offset: int) -> bool:
   return stat.st_size == offset and time.time() - stat.st_mtime > SPOOL_RETENTION_SECONDS
 
 
+def is_span_record(record: object) -> bool:
+  if not isinstance(record, dict):
+    return False
+  if record.get("type") == "span":
+    return True
+  return (
+    record.get("type") is None
+    and isinstance(record.get("spanId"), str)
+    and isinstance(record.get("traceId"), str)
+    and isinstance(record.get("attributes"), dict)
+  )
+
+
 def sync_otel(logs: Path) -> int:
-  """Split raw CLI OTEL spans into per-session otel.jsonl files. Returns the number of spans routed."""
+  """Split raw CLI/VS Code spans into per-session otel.jsonl files; return the number routed."""
   spool = _spool_files(logs)
   if not spool:
     return 0
@@ -196,7 +209,7 @@ def sync_otel(logs: Path) -> int:
           span = json.loads(raw)
         except json.JSONDecodeError:
           continue
-        if not isinstance(span, dict) or span.get("type") != "span":
+        if not is_span_record(span):
           continue
         cid = (span.get("attributes") or {}).get("gen_ai.conversation.id")
         if cid:

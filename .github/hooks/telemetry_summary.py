@@ -36,6 +36,7 @@ from log_hook import (  # noqa: E402
 # Waiting longer than this for the user means they walked away: the wait is not counted as manual
 # review and an unfinished session is shown as idle instead of in progress.
 IDLE_TIMEOUT_MS = 30 * 60 * 1000
+COPILOT_SESSION_LOG_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 SESSION_METRICS_PATH = LOGS_DIR / "session-metrics.json"
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 STORY_KEY_RE = re.compile(r"\b([A-Za-z]{2,10}[0-9]*-\d+)\b")
@@ -174,6 +175,15 @@ def to_ist(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
 
+def timestamp_ms(value) -> int | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
 def mins(ms: int) -> float:
     return round(ms / 60000, 2)
 
@@ -261,7 +271,8 @@ def prompt_history_for(events: list[dict]) -> list[dict]:
 
 
 def summarise_session(session_id: str, events: list[dict], by_session: dict, fallback_user,
-                      now_ms: int | None = None, descendant_ids: set[str] = frozenset()) -> dict | None:
+                      now_ms: int | None = None, descendant_ids: set[str] = frozenset(),
+                      include_non_story: bool = False) -> dict | None:
     now_ms = now_ms if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
     prompts = [e for e in events if e["event"] == "userPromptSubmitted"]
     if not prompts:
@@ -289,7 +300,9 @@ def summarise_session(session_id: str, events: list[dict], by_session: dict, fal
                     story_prompt_row = story_prompt_row or row
                     keys.extend(k for k in found if k not in keys)
     if story_prompt_row is None:
-        return None
+        if not include_non_story or not prompts:
+            return None
+        story_prompt_row = prompts[0]
 
     # The key may only arrive in a later reply; an earlier "@story ..." prompt is the real request.
     title_row = next((r for r in prompts if r["_ms"] <= story_prompt_row["_ms"] and "@story" in prompt_of(r).lower()), story_prompt_row)
@@ -392,9 +405,10 @@ def summarise_session(session_id: str, events: list[dict], by_session: dict, fal
 
     user_id = next((e.get("user_id") for e in events if e.get("user_id")), None)
     return {
+        "source": "hook-events",
         "session_id": session_id,
         "user_id": user_id or fallback_user() or "unknown",
-        "story_key": keys[0],
+        "story_key": keys[0] if keys else "",
         "story_keys": keys,
         "story_prompt": prompt_of(title_row).strip(),
         "prompt_count": len(prompt_history),
@@ -428,14 +442,112 @@ def summarise_session(session_id: str, events: list[dict], by_session: dict, fal
 
 def _span_ms(span: dict) -> float:
     try:
-        (s0, n0), (s1, n1) = span["startTime"], span["endTime"]
+        start, end = span["startTime"], span["endTime"]
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+            return max(0.0, end - start)
+        (s0, n0), (s1, n1) = start, end
         return max(0.0, (s1 - s0) * 1000 + (n1 - n0) / 1e6)
     except (KeyError, TypeError, ValueError):
         return 0.0
 
 
+def _span_epoch_ms(value) -> int | None:
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        try:
+            return int(value[0]) * 1000 + int(value[1]) // 1_000_000
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def load_otel_only_cards(otel_paths: list[Path], existing_session_ids: set[str], fallback_user,
+                         otel: dict[str, dict], now_ms: int) -> list[dict]:
+    """Create limited cards for OTel conversations that have no hook-event session."""
+    sessions: dict[str, list[dict]] = {}
+    for path in otel_paths:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                span = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not session_store.is_span_record(span):
+                continue
+            attrs = span.get("attributes") or {}
+            sid = attrs.get("gen_ai.conversation.id")
+            if sid and attrs.get("gen_ai.operation.name") == "invoke_agent":
+                sessions.setdefault(sid, []).append(span)
+
+    cards = []
+    for session_id, spans in sessions.items():
+        if session_id in existing_session_ids:
+            continue
+        intervals = []
+        story_keys: list[str] = []
+        for span in spans:
+            start = _span_epoch_ms(span.get("startTime"))
+            end = _span_epoch_ms(span.get("endTime"))
+            if start is not None and end is not None and end >= start:
+                intervals.append((start, end))
+            attrs = span.get("attributes") or {}
+            branch = attrs.get("github.copilot.git.branch") or attrs.get("copilot_chat.repo.head_branch_name")
+            for key in story_keys_in(str(branch or "")):
+                if key not in story_keys:
+                    story_keys.append(key)
+        if not intervals:
+            continue
+
+        intervals.sort()
+        start_ms = intervals[0][0]
+        end_ms = max(end for _, end in intervals)
+        active_ms = 0
+        active_end = None
+        for start, end in intervals:
+            if active_end is None or start > active_end:
+                active_ms += end - start
+                active_end = end
+            elif end > active_end:
+                active_ms += end - active_end
+                active_end = end
+        idle = now_ms - end_ms > IDLE_TIMEOUT_MS
+        story_label = f" for {', '.join(story_keys)}" if story_keys else ""
+        cards.append({
+            "source": "otel-only",
+            "session_id": session_id,
+            "user_id": fallback_user() or "unknown",
+            "story_key": story_keys[0] if story_keys else "",
+            "story_keys": story_keys,
+            "story_prompt": f"Copilot Chat session{story_label}; prompt content not captured.",
+            "prompt_count": len(spans),
+            "prompt_history": [],
+            "status": "idle" if idle else "in-progress",
+            "stage": "unknown",
+            "session_start_ist": to_ist(start_ms),
+            "session_end_ist": to_ist(end_ms),
+            "session_start_ms": start_ms,
+            "session_duration_mins": mins(active_ms),
+            "session_duration_ms": active_ms,
+            "subagent_count": 0,
+            "subagent_breakdown": [],
+            "skill_count": 0,
+            "skill_breakdown": [],
+            "manual_review_mins": 0,
+            "manual_review_ms": 0,
+            "retry_count": None,
+            "error_count": None,
+            "otel": otel.get(session_id),
+            "log_state": None,
+        })
+    return cards
+
+
 def load_otel_sessions(*otel_paths: Path) -> dict[str, dict]:
-    """Aggregate CLI-native OTEL spans per gen_ai.conversation.id."""
+    """Aggregate native OTEL spans per gen_ai.conversation.id."""
     sessions: dict[str, dict] = {}
     lines_iter = (
         line for path in otel_paths if path.exists()
@@ -446,7 +558,7 @@ def load_otel_sessions(*otel_paths: Path) -> dict[str, dict]:
             span = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if span.get("type") != "span":
+        if not session_store.is_span_record(span):
             continue
         attrs = span.get("attributes") or {}
         sid = attrs.get("gen_ai.conversation.id")
@@ -454,7 +566,8 @@ def load_otel_sessions(*otel_paths: Path) -> dict[str, dict]:
             continue
         agg = sessions.setdefault(sid, {
             "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
-            "ai_credits": 0.0, "llm_calls": 0, "llm_duration_ms": 0.0, "tool_calls": 0, "tool_errors": 0,
+            "ai_credits": 0.0, "ai_credits_available": False, "llm_calls": 0, "llm_duration_ms": 0.0,
+            "tool_calls": 0, "tool_errors": 0,
             "tool_duration_ms": 0.0, "agent_invocations": 0, "models": {}, "tools": {},
         })
         op = attrs.get("gen_ai.operation.name")
@@ -469,8 +582,11 @@ def load_otel_sessions(*otel_paths: Path) -> dict[str, dict]:
             agg["input_tokens"] += tin
             agg["output_tokens"] += tout
             agg["cache_read_tokens"] += attrs.get("gen_ai.usage.cache_read.input_tokens") or 0
-            agg["cache_write_tokens"] += attrs.get("gen_ai.usage.cache_write.input_tokens") or 0
-            agg["ai_credits"] += (attrs.get("github.copilot.nano_aiu") or 0) / 1e9
+            agg["cache_write_tokens"] += (
+                attrs.get("gen_ai.usage.cache_write.input_tokens")
+                or attrs.get("gen_ai.usage.cache_creation.input_tokens")
+                or 0
+            )
             agg["llm_duration_ms"] += _span_ms(span)
         elif op == "execute_tool":
             tool = attrs.get("gen_ai.tool.name") or "unknown"
@@ -485,8 +601,13 @@ def load_otel_sessions(*otel_paths: Path) -> dict[str, dict]:
             agg["tool_duration_ms"] += dur
         elif op == "invoke_agent":
             agg["agent_invocations"] += 1
+            nano_aiu = attrs.get("github.copilot.nano_aiu")
+            if nano_aiu is not None:
+                agg["ai_credits"] += nano_aiu / 1e9
+                agg["ai_credits_available"] = True
     for agg in sessions.values():
-        agg["ai_credits"] = round(agg["ai_credits"], 3)
+        agg["ai_credits"] = round(agg["ai_credits"], 3) if agg["ai_credits_available"] else None
+        del agg["ai_credits_available"]
         agg["llm_duration_ms"] = round(agg["llm_duration_ms"])
         agg["tool_duration_ms"] = round(agg["tool_duration_ms"])
         agg["total_tokens"] = agg["input_tokens"] + agg["output_tokens"]
@@ -495,6 +616,256 @@ def load_otel_sessions(*otel_paths: Path) -> dict[str, dict]:
         agg["models"] = [{"model": k, **v} for k, v in agg["models"].items()]
         agg["tools"] = [{"tool": k, **v} for k, v in sorted(agg["tools"].items(), key=lambda kv: -kv[1]["calls"])]
     return sessions
+
+
+def load_copilot_session_cards(state_dir: Path, repo_root: Path, existing_cards: dict[str, dict],
+                               fallback_user, now_ms: int) -> list[dict]:
+    """Read local Copilot agent session events for this workspace and build UI cards."""
+    try:
+        repo_root = repo_root.resolve()
+    except OSError:
+        return []
+
+    cards = []
+    cutoff_ms = now_ms - COPILOT_SESSION_LOG_MAX_AGE_MS
+    for event_path in sorted(state_dir.glob("*/events.jsonl")):
+        try:
+            if event_path.stat().st_mtime * 1000 < cutoff_ms:
+                continue
+            lines = event_path.open(encoding="utf-8")
+        except OSError:
+            continue
+
+        session_id = event_path.parent.name
+        start_ms = None
+        context: dict = {}
+        prompts: list[dict] = []
+        times: list[int] = []
+        usage_by_model: dict[str, dict] = {}
+        usage_ids: set[str] = set()
+        selected_agents: Counter = Counter()
+        shutdown_snapshot = None
+        tools: dict[str, dict] = {}
+        tool_starts: dict[str, tuple[str, int]] = {}
+        tool_calls = tool_errors = tool_duration_ms = 0
+        last_event_ms = None
+
+        with lines:
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                data = event.get("data") or {}
+                if not isinstance(data, dict):
+                    continue
+                event_ms_value = timestamp_ms(event.get("timestamp"))
+                event_type = event.get("type")
+                if event_ms_value is not None:
+                    times.append(event_ms_value)
+                    last_event_ms = max(last_event_ms or event_ms_value, event_ms_value)
+
+                if event_type == "session.start":
+                    session_id = data.get("sessionId") or session_id
+                    context = data.get("context") if isinstance(data.get("context"), dict) else {}
+                    start_ms = event_ms_value or timestamp_ms(data.get("startTime"))
+                elif event_type == "session.resume":
+                    resume_context = data.get("context")
+                    if isinstance(resume_context, dict):
+                        context = {**context, **resume_context}
+                elif event_type == "user.message":
+                    content = data.get("content")
+                    if isinstance(content, str) and content.strip() and event_ms_value is not None:
+                        prompts.append({"_ms": event_ms_value, "prompt": content.strip()})
+                elif event_type == "subagent.selected":
+                    agent_name = data.get("agentDisplayName")
+                    if isinstance(agent_name, str) and agent_name.strip():
+                        selected_agents[agent_name.strip()] += 1
+                elif event_type == "session.usage_record":
+                    usage = data.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    accounting = usage.get("accounting") or {}
+                    usage_id = accounting.get("usageId")
+                    if usage_id and usage_id in usage_ids:
+                        continue
+                    if usage_id:
+                        usage_ids.add(usage_id)
+                    model_name = usage.get("responseModel") or usage.get("model") or "unknown"
+                    model = usage_by_model.setdefault(model_name, {
+                        "model": model_name, "calls": 0, "input_tokens": 0, "output_tokens": 0,
+                    })
+                    model["calls"] += 1
+                    model["input_tokens"] += usage.get("inputTokens") or 0
+                    model["output_tokens"] += usage.get("outputTokens") or 0
+                    model["cache_read_tokens"] = model.get("cache_read_tokens", 0) + (usage.get("cacheReadTokens") or 0)
+                    model["cache_write_tokens"] = model.get("cache_write_tokens", 0) + (usage.get("cacheWriteTokens") or 0)
+                    model["duration_ms"] = model.get("duration_ms", 0) + (usage.get("duration") or 0)
+                    copilot_usage = usage.get("copilotUsage") or {}
+                    model["nano_aiu"] = model.get("nano_aiu", 0) + (copilot_usage.get("totalNanoAiu") or 0)
+                    model["ai_credits_available"] = (
+                        model.get("ai_credits_available", False)
+                        or "totalNanoAiu" in copilot_usage
+                    )
+                elif event_type == "session.shutdown":
+                    shutdown_snapshot = data.get("modelMetrics")
+                elif event_type == "tool.execution_start":
+                    tool_id = data.get("toolCallId")
+                    if tool_id:
+                        tool_starts[tool_id] = (
+                            data.get("toolName") or "unknown",
+                            event_ms_value or 0,
+                        )
+                elif event_type == "tool.execution_complete":
+                    tool_id = data.get("toolCallId")
+                    if not tool_id:
+                        continue
+                    name, started_ms = tool_starts.pop(tool_id, (data.get("toolName") or "unknown", 0))
+                    duration = max(0, event_ms_value - started_ms) if event_ms_value and started_ms else 0
+                    failed = data.get("success") is False
+                    entry = tools.setdefault(name, {"tool": name, "calls": 0, "errors": 0, "duration_ms": 0})
+                    entry["calls"] += 1
+                    entry["errors"] += int(failed)
+                    entry["duration_ms"] += duration
+                    tool_calls += 1
+                    tool_errors += int(failed)
+                    tool_duration_ms += duration
+
+        if not start_ms or not last_event_ms:
+            continue
+        cwd = context.get("cwd")
+        if not isinstance(cwd, str):
+            continue
+        try:
+            workspace = Path(cwd).expanduser().resolve()
+            workspace.relative_to(repo_root)
+        except (OSError, ValueError):
+            continue
+
+        branch = str(context.get("branch") or "")
+        story_keys: list[str] = []
+        for key in story_keys_in(branch):
+            if key not in story_keys:
+                story_keys.append(key)
+        for prompt in prompts:
+            for key in story_keys_in(prompt["prompt"]):
+                if key not in story_keys:
+                    story_keys.append(key)
+        story_prompt = next(
+            (prompt["prompt"] for prompt in prompts if story_keys_in(prompt["prompt"])),
+            prompts[0]["prompt"] if prompts else "Copilot Chat session",
+        )
+
+        if not usage_by_model and isinstance(shutdown_snapshot, dict):
+            for model_name, snapshot in shutdown_snapshot.items():
+                usage = snapshot.get("usage") or {}
+                model = usage_by_model.setdefault(model_name, {
+                    "model": model_name, "calls": 0, "input_tokens": 0, "output_tokens": 0,
+                    "cache_read_tokens": 0, "cache_write_tokens": 0, "duration_ms": 0, "nano_aiu": 0,
+                })
+                requests = snapshot.get("requests") or {}
+                model["calls"] = requests.get("count") or 0
+                model["input_tokens"] = usage.get("inputTokens") or 0
+                model["output_tokens"] = usage.get("outputTokens") or 0
+                model["cache_read_tokens"] = usage.get("cacheReadTokens") or 0
+                model["cache_write_tokens"] = usage.get("cacheWriteTokens") or 0
+                model["nano_aiu"] = snapshot.get("totalNanoAiu") or 0
+                model["ai_credits_available"] = "totalNanoAiu" in snapshot
+
+        input_tokens = sum(model.get("input_tokens", 0) for model in usage_by_model.values())
+        output_tokens = sum(model.get("output_tokens", 0) for model in usage_by_model.values())
+        cache_read_tokens = sum(model.get("cache_read_tokens", 0) for model in usage_by_model.values())
+        cache_write_tokens = sum(model.get("cache_write_tokens", 0) for model in usage_by_model.values())
+        ai_credits = sum(model.get("nano_aiu", 0) for model in usage_by_model.values()) / 1e9
+        llm_duration_ms = sum(model.get("duration_ms", 0) for model in usage_by_model.values())
+        model_cards = [
+            {key: model[key] for key in ("model", "calls", "input_tokens", "output_tokens")}
+            for model in usage_by_model.values()
+        ]
+        subagent_breakdown = [
+            {"agent_name": name, "runs": runs, "duration_mins": 0, "duration_ms": 0}
+            for name, runs in selected_agents.items()
+        ]
+        active_ms = active_between(start_ms, last_event_ms, times)
+        copilot_card = {
+            "source": "copilot-chat",
+            "session_id": session_id,
+            "user_id": fallback_user() or "unknown",
+            "story_key": story_keys[0] if story_keys else "",
+            "story_keys": story_keys,
+            "story_prompt": story_prompt,
+            "prompt_count": len(prompts),
+            "prompt_history": [
+                {"timestamp_ist": to_ist(prompt["_ms"]), "prompt": prompt["prompt"]}
+                for prompt in prompts
+            ],
+            "status": "idle" if now_ms - last_event_ms > IDLE_TIMEOUT_MS else "in-progress",
+            "stage": "unknown",
+            "session_start_ist": to_ist(start_ms),
+            "session_end_ist": to_ist(last_event_ms),
+            "session_start_ms": start_ms,
+            "session_duration_mins": mins(active_ms),
+            "session_duration_ms": active_ms,
+            "subagent_count": len(subagent_breakdown),
+            "subagent_breakdown": subagent_breakdown,
+            "skill_count": 0,
+            "skill_breakdown": [],
+            "manual_review_mins": 0,
+            "manual_review_ms": 0,
+            "retry_count": None,
+            "error_count": None,
+            "otel": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "cache_write_tokens": cache_write_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "ai_credits": (
+                    round(ai_credits, 3)
+                    if any(model.get("ai_credits_available") for model in usage_by_model.values())
+                    else None
+                ),
+                "llm_calls": sum(model["calls"] for model in model_cards),
+                "llm_duration_ms": round(llm_duration_ms),
+                "tool_calls": tool_calls,
+                "tool_errors": tool_errors,
+                "tool_duration_ms": tool_duration_ms,
+                "agent_invocations": len(prompts),
+                "models": model_cards,
+                "tools": sorted(tools.values(), key=lambda item: -item["calls"]),
+            },
+            "log_state": None,
+        }
+        existing_card = existing_cards.get(session_id)
+        if existing_card is None:
+            cards.append(copilot_card)
+        else:
+            if usage_by_model:
+                existing_metrics = existing_card.get("otel") or {}
+                copilot_metrics = copilot_card["otel"]
+                if copilot_metrics["total_tokens"] == 0 and existing_metrics.get("total_tokens", 0) > 0:
+                    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens"):
+                        copilot_metrics[key] = existing_metrics[key]
+                if copilot_metrics["ai_credits"] is None:
+                    copilot_metrics["ai_credits"] = existing_metrics.get("ai_credits")
+                existing_card["otel"] = copilot_metrics
+
+            existing_breakdown = existing_card.get("subagent_breakdown", [])
+            for observed in subagent_breakdown:
+                matched = next(
+                    (agent for agent in existing_breakdown
+                     if agent["agent_name"].casefold() == observed["agent_name"].casefold()),
+                    None,
+                )
+                if matched:
+                    matched["runs"] = max(matched["runs"], observed["runs"])
+                else:
+                    existing_breakdown.append(observed)
+            existing_card["subagent_breakdown"] = existing_breakdown
+            existing_card["subagent_count"] = len(existing_breakdown)
+    return cards
 
 
 def rehome_subagent_rows(rows: list[dict]) -> dict[str, str]:
@@ -533,12 +904,13 @@ def descendants_by_root(parents: dict[str, str]) -> dict[str, set[str]]:
 
 def build_summary(logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH, gh_user=resolve_github_user,
                   verify_prs: bool = False, otel_path: Path | None = None, now_ms: int | None = None,
-                  only_session: str | None = None) -> dict:
+                  only_session: str | None = None, copilot_state_dir: Path | None = None) -> dict:
     if otel_path:
-        otel = load_otel_sessions(otel_path)
+        otel_paths = [otel_path]
     else:
         session_store.sync_otel(logs_dir)
-        otel = load_otel_sessions(*session_store.session_files(logs_dir, session_store.OTEL_FILE, only_session))
+        otel_paths = session_store.session_files(logs_dir, session_store.OTEL_FILE, only_session)
+    otel = load_otel_sessions(*otel_paths)
     rows = load_rows(*session_store.session_files(logs_dir, session_store.HOOKS_FILE, only_session))
     subagent_ids = {
         r["agent_id"] for r in rows
@@ -567,6 +939,51 @@ def build_summary(logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH, gh_user=
     for card in cards:
         card["otel"] = otel.get(card["session_id"])
         card["log_state"] = session_store.session_state(logs_dir, card["session_id"])
+    current_ms = now_ms if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
+    state_dir = copilot_state_dir
+    if state_dir is None and env_path.resolve() == ENV_PATH.resolve():
+        state_dir = Path.home() / ".copilot" / "session-state"
+    if telemetry_enabled(env_path) and state_dir is not None:
+        copilot_cards = load_copilot_session_cards(
+            state_dir,
+            env_path.parent,
+            {card["session_id"]: card for card in cards},
+            fallback_user,
+            current_ms,
+        )
+        if only_session:
+            copilot_cards = [card for card in copilot_cards if card["session_id"] == only_session]
+        for copilot_card in copilot_cards:
+            events = by_session.get(copilot_card["session_id"], [])
+            hook_card = summarise_session(
+                copilot_card["session_id"], events, by_session, fallback_user, current_ms,
+                descendants.get(copilot_card["session_id"], set()), include_non_story=True,
+            ) if events else None
+            if hook_card is None:
+                continue
+
+            hook_subagents = hook_card["subagent_breakdown"]
+            for observed in copilot_card["subagent_breakdown"]:
+                matched = next(
+                    (agent for agent in hook_subagents
+                     if agent["agent_name"].casefold() == observed["agent_name"].casefold()),
+                    None,
+                )
+                if matched:
+                    matched["runs"] = max(matched["runs"], observed["runs"])
+                else:
+                    hook_subagents.append(observed)
+            hook_card["subagent_count"] = len(hook_subagents)
+            copilot_card["source"] = "hook-events"
+            for field in (
+                "stage", "subagent_count", "subagent_breakdown", "skill_count", "skill_breakdown",
+                "manual_review_mins", "manual_review_ms", "retry_count", "error_count",
+            ):
+                copilot_card[field] = hook_card[field]
+        cards.extend(copilot_cards)
+    cards.extend(load_otel_only_cards(
+        otel_paths, {card["session_id"] for card in cards}, fallback_user, otel, current_ms,
+    ))
     cards.sort(key=lambda c: c["session_start_ms"], reverse=True)
     story_keys = {key for card in cards for key in card["story_keys"]}
     completed, pr_error = verify_story_prs(story_keys, ENV_PATH.parent) if verify_prs else ([], None)
@@ -639,9 +1056,14 @@ def main() -> int:
     parser.add_argument("--env", type=Path, default=ENV_PATH)
     parser.add_argument("--verify-prs", action="store_true", help="verify story PRs via gh in configured repositories")
     parser.add_argument("--otel", type=Path, default=None, help="read spans from this single OTEL export file instead of the per-session otel.jsonl files")
+    parser.add_argument("--copilot-state-dir", type=Path, default=Path.home() / ".copilot" / "session-state",
+                        help="read local Copilot agent session events from this directory")
     parser.add_argument("--out", type=Path, default=None, help="also write the collective per-session JSON here")
     args = parser.parse_args()
-    summary = build_summary(args.logs_dir, args.env, verify_prs=args.verify_prs, otel_path=args.otel)
+    summary = build_summary(
+        args.logs_dir, args.env, verify_prs=args.verify_prs, otel_path=args.otel,
+        copilot_state_dir=args.copilot_state_dir,
+    )
     if args.out:
         write_collective(summary, args.out)
     print(json.dumps(summary, indent=2) if args.json else render_text(summary))
