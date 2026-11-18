@@ -15,6 +15,24 @@ LOGS_DIR = PROJECT_ROOT / "logs"
 TELEMETRY_FLAG = "HARNESS_TELEMETRY"
 
 
+def export_completed_session(session_id: str) -> None:
+  """Send the finished session's merged metrics to the telemetry API (no-op unless configured).
+  Never lets an export problem break the hook; undelivered payloads wait in logs/outbox/."""
+  try:
+    import telemetry_export  # imported lazily: it imports this module
+    telemetry_export.export_session(session_id, LOGS_DIR, ENV_PATH)
+  except Exception as error:  # noqa: BLE001
+    print(f"telemetry export skipped: {error}", file=sys.stderr)
+
+
+def archive_old_sessions() -> None:
+  """Compress completed sessions older than the retention window; never breaks the hook."""
+  try:
+    session_store.archive_completed(LOGS_DIR)
+  except Exception as error:  # noqa: BLE001
+    print(f"telemetry archive skipped: {error}", file=sys.stderr)
+
+
 def read_env_value(key: str, env_path=None):
   """Return `key` from a dotenv file (supports `export`, quotes and trailing comments)."""
   try:
@@ -110,6 +128,8 @@ def main():
   root = session_store.append_event(LOGS_DIR, log_entry)
   if root and event == "sessionEnd":
     session_store.complete_session(LOGS_DIR, root)
+    export_completed_session(root)
+    archive_old_sessions()
 
   sys.exit(0)
 

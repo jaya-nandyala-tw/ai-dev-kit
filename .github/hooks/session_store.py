@@ -23,6 +23,8 @@ except ImportError:  # Windows: sync is best-effort without the lock
   fcntl = None
 
 ACTIVE, COMPLETED = "active", "completed"
+ARCHIVE = "archive"
+ARCHIVE_AFTER_DAYS = 7
 UNASSIGNED = "_unassigned"
 HOOKS_FILE, OTEL_FILE = "hooks.jsonl", "otel.jsonl"
 SPOOL_DIR = "otel-spool"
@@ -211,11 +213,35 @@ def sync_otel(logs: Path) -> int:
   return routed
 
 
-def session_files(logs: Path, name: str) -> list[Path]:
+def session_files(logs: Path, name: str, only_session: str | None = None) -> list[Path]:
+  """Per-session files in active/ and completed/; `only_session` limits it to that one session folder."""
+  folder = safe_name(only_session) if only_session else "*"
   return [
     path for state in (ACTIVE, COMPLETED) if (logs / state).is_dir()
-    for path in sorted((logs / state).glob(f"*/{name}")) if path.parent.name != UNASSIGNED
+    for path in sorted((logs / state).glob(f"{folder}/{name}")) if path.parent.name != UNASSIGNED
   ]
+
+
+def archive_completed(logs: Path, older_than_days: float = ARCHIVE_AFTER_DAYS, now: float | None = None) -> list[str]:
+  """Compress completed/<id> folders untouched for `older_than_days` into archive/<id>.tar.gz and remove them.
+  Exported payloads live in logs/outbox/ (or the DB), so nothing the export needs is lost."""
+  base = logs / COMPLETED
+  if not base.is_dir():
+    return []
+  cutoff = (now if now is not None else time.time()) - older_than_days * 86400
+  archived = []
+  for folder in sorted(base.iterdir()):
+    if not folder.is_dir():
+      continue
+    newest = max((p.stat().st_mtime for p in folder.rglob("*") if p.is_file()), default=folder.stat().st_mtime)
+    if newest > cutoff:
+      continue
+    target = logs / ARCHIVE
+    target.mkdir(parents=True, exist_ok=True)
+    shutil.make_archive(str(target / folder.name), "gztar", root_dir=base, base_dir=folder.name)
+    shutil.rmtree(folder, ignore_errors=True)
+    archived.append(folder.name)
+  return archived
 
 
 def session_state(logs: Path, root: str) -> str | None:
@@ -232,6 +258,8 @@ if __name__ == "__main__":
   command = sys.argv[1] if len(sys.argv) > 1 else ""
   if command == "sync":
     print(json.dumps({"spans": sync_otel(logs_dir)}))
+  elif command == "archive":
+    print(json.dumps({"archived": archive_completed(logs_dir)}))
   else:
-    print("usage: session_store.py sync")
+    print("usage: session_store.py sync | archive")
     sys.exit(2)

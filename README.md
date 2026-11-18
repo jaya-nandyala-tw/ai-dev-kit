@@ -207,6 +207,22 @@ Hook events with no session id (and no sub-agent link to one) are not logged. `l
 Sessions are associated with ticket keys found in prompts; multiple sessions for the same story remain
 separate cards.
 
+### Central store: FastAPI + Postgres + Grafana (optional)
+
+When a session ends, `.github/hooks/telemetry_export.py` sends the merged hook + OTEL metrics of that
+completed session to the ingest API in `telemetry-service/`, which upserts them into Postgres. Grafana
+reads only that database, so it shows **completed sessions only**, in a layout similar to the UI cards.
+
+- **PII:** the user id is never sent or stored. The hook replaces it with `u_<12 hex of HMAC-SHA256>` using
+  `TELEMETRY_USER_SALT` (share one salt across the team so a person maps to one pseudonym; without it
+  every user is `u_anonymous`). The API drops unknown fields and rejects any `user_ref` that is not a
+  masked value, and Postgres has a matching `CHECK`. Prompts and prompt history are not sent; the story
+  title (first prompt) is sent with emails and the user id scrubbed, so avoid secrets in prompts.
+- **Enable:** set `TELEMETRY_API_URL`, `TELEMETRY_API_KEY` and `TELEMETRY_USER_SALT` in `.env` (see
+  `.env.example`). Unset means no export. Failed deliveries wait in `logs/outbox/` and are retried at the
+  next session end or with `python3 .github/hooks/telemetry_export.py flush`.
+- **Run the stack:** see [`telemetry-service/README.md`](telemetry-service/README.md).
+
 ## Contributing
 
 See `CONTRIBUTING.md` for how to propose changes to the shared harness while keeping it portal-agnostic.

@@ -404,6 +404,7 @@ def summarise_session(session_id: str, events: list[dict], by_session: dict, fal
         "session_start_ist": to_ist(start_ms),
         "session_end_ist": to_ist(end_ms),
         "session_start_ms": start_ms,
+        "session_end_ms": end_ms,
         "session_duration_mins": mins(active_session_ms),
         "session_duration_ms": active_session_ms,
         "subagent_count": len(breakdown),
@@ -531,13 +532,14 @@ def descendants_by_root(parents: dict[str, str]) -> dict[str, set[str]]:
 
 
 def build_summary(logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH, gh_user=resolve_github_user,
-                  verify_prs: bool = False, otel_path: Path | None = None, now_ms: int | None = None) -> dict:
+                  verify_prs: bool = False, otel_path: Path | None = None, now_ms: int | None = None,
+                  only_session: str | None = None) -> dict:
     if otel_path:
         otel = load_otel_sessions(otel_path)
     else:
         session_store.sync_otel(logs_dir)
-        otel = load_otel_sessions(*session_store.session_files(logs_dir, session_store.OTEL_FILE))
-    rows = load_rows(*session_store.session_files(logs_dir, session_store.HOOKS_FILE))
+        otel = load_otel_sessions(*session_store.session_files(logs_dir, session_store.OTEL_FILE, only_session))
+    rows = load_rows(*session_store.session_files(logs_dir, session_store.HOOKS_FILE, only_session))
     subagent_ids = {
         r["agent_id"] for r in rows
         if r.get("event") in ("subagentStart", "subagentStop") and r.get("agent_id")

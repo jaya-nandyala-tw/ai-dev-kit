@@ -1,0 +1,206 @@
+{
+  "uid": "session-metrics",
+  "title": "Session Metrics (completed sessions)",
+  "tags": ["telemetry"],
+  "timezone": "Asia/Kolkata",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-30d", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "user", "label": "User (masked)", "type": "query",
+        "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+        "query": "SELECT DISTINCT user_ref FROM session_metrics ORDER BY 1",
+        "refresh": 2, "multi": true, "includeAll": true, "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "story", "label": "User story", "type": "query",
+        "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+        "query": "SELECT DISTINCT unnest(story_keys) AS story FROM session_metrics ORDER BY 1",
+        "refresh": 2, "multi": true, "includeAll": true, "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "session", "label": "Session card", "type": "query",
+        "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+        "query": "SELECT to_char(started_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon HH24:MI') || ' · ' || array_to_string(story_keys, ',') || ' · ' || left(story_title, 60) AS __text, session_id AS __value FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[] ORDER BY started_at DESC",
+        "refresh": 2, "multi": false, "includeAll": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Completed sessions", "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT count(*) AS sessions FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[]" }],
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "#0f766e" } }, "overrides": [] }
+    },
+    {
+      "id": 2, "type": "stat", "title": "Avg overall execution", "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT coalesce(avg(overall_ms), 0) / 60000.0 AS minutes FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[]" }],
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1 }, "overrides": [] }
+    },
+    {
+      "id": 3, "type": "stat", "title": "Avg manual review", "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT coalesce(avg(manual_review_ms), 0) / 60000.0 AS minutes FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[]" }],
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1 }, "overrides": [] }
+    },
+    {
+      "id": 4, "type": "stat", "title": "Total tokens", "gridPos": { "x": 12, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT coalesce(sum(total_tokens), 0) AS tokens FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[]" }],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 5, "type": "stat", "title": "AI credits", "gridPos": { "x": 16, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT coalesce(sum(ai_credits), 0) AS credits FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[]" }],
+      "fieldConfig": { "defaults": { "decimals": 2 }, "overrides": [] }
+    },
+    {
+      "id": 6, "type": "stat", "title": "Errors", "gridPos": { "x": 20, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT coalesce(sum(error_count), 0) AS errors FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[]" }],
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] }
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Sessions per day", "gridPos": { "x": 0, "y": 4, "w": 8, "h": 7 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "time_series", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT date_trunc('day', started_at) AS time, count(*) AS sessions FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[] GROUP BY 1 ORDER BY 1" }],
+      "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "fillOpacity": 70 }, "color": { "mode": "fixed", "fixedColor": "#0f766e" }, "decimals": 0 }, "overrides": [] }
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Tokens per day", "gridPos": { "x": 8, "y": 4, "w": 8, "h": 7 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "time_series", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT date_trunc('day', started_at) AS time, sum(input_tokens) AS input, sum(output_tokens) AS output FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[] GROUP BY 1 ORDER BY 1" }],
+      "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "fillOpacity": 70, "stacking": { "mode": "normal" } }, "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 9, "type": "piechart", "title": "Sessions by final stage", "gridPos": { "x": 16, "y": 4, "w": 8, "h": 7 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT final_stage, count(*) AS sessions FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[] GROUP BY 1 ORDER BY 2 DESC" }],
+      "options": { "pieType": "donut", "legend": { "displayMode": "table", "placement": "right", "values": ["value"] } }
+    },
+    {
+      "id": 10, "type": "bargauge", "title": "Avg time per sub-agent (min)", "gridPos": { "x": 0, "y": 11, "w": 12, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT a.agent_name, sum(a.duration_ms) / 60000.0 / count(DISTINCT m.session_id) AS minutes FROM session_subagents a JOIN session_metrics m USING (session_id) WHERE $__timeFilter(m.started_at) AND m.user_ref IN (${user:singlequote}) AND m.story_keys && ARRAY[${story:singlequote}]::text[] GROUP BY 1 ORDER BY 2 DESC" }],
+      "options": { "orientation": "horizontal", "displayMode": "gradient", "reduceOptions": { "values": true, "fields": "/^minutes$/", "calcs": ["lastNotNull"] }, "namePlacement": "left" },
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1, "min": 0, "color": { "mode": "fixed", "fixedColor": "#0f766e" } }, "overrides": [] }
+    },
+    {
+      "id": 11, "type": "bargauge", "title": "Avg time per skill (min)", "gridPos": { "x": 12, "y": 11, "w": 12, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT s.skill_name, sum(s.duration_ms) / 60000.0 / count(DISTINCT m.session_id) AS minutes FROM session_skills s JOIN session_metrics m USING (session_id) WHERE $__timeFilter(m.started_at) AND m.user_ref IN (${user:singlequote}) AND m.story_keys && ARRAY[${story:singlequote}]::text[] GROUP BY 1 ORDER BY 2 DESC" }],
+      "options": { "orientation": "horizontal", "displayMode": "gradient", "reduceOptions": { "values": true, "fields": "/^minutes$/", "calcs": ["lastNotNull"] }, "namePlacement": "left" },
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1, "min": 0, "color": { "mode": "fixed", "fixedColor": "#b45309" } }, "overrides": [] }
+    },
+    {
+      "id": 12, "type": "table", "title": "Completed sessions", "gridPos": { "x": 0, "y": 19, "w": 24, "h": 9 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code",
+        "rawSql": "SELECT started_at AS \"Start\", ended_at AS \"End\", user_ref AS \"User (masked)\", array_to_string(story_keys, ', ') AS \"Story\", story_title AS \"Title\", final_stage AS \"Stage\", round(overall_ms / 60000.0, 1) AS \"Overall (min)\", round(manual_review_ms / 60000.0, 1) AS \"Manual review (min)\", subagent_count AS \"Sub-agents\", skill_count AS \"Skills\", total_tokens AS \"Tokens\", ai_credits AS \"AI credits\", error_count AS \"Errors\" FROM session_metrics WHERE $__timeFilter(started_at) AND user_ref IN (${user:singlequote}) AND story_keys && ARRAY[${story:singlequote}]::text[] ORDER BY started_at DESC" }],
+      "options": { "showHeader": true, "cellHeight": "sm" }
+    },
+    {
+      "id": 20, "type": "row", "title": "Session card (selected session)", "collapsed": false, "gridPos": { "x": 0, "y": 28, "w": 24, "h": 1 }
+    },
+    {
+      "id": 21, "type": "stat", "title": "User (masked)", "gridPos": { "x": 0, "y": 29, "w": 4, "h": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT user_ref FROM session_metrics WHERE session_id = '${session}'" }],
+      "options": { "textMode": "value", "reduceOptions": { "values": false, "fields": "/^user_ref$/", "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 22, "type": "stat", "title": "User story", "gridPos": { "x": 4, "y": 29, "w": 8, "h": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT array_to_string(story_keys, ', ') || ' — ' || story_title AS story FROM session_metrics WHERE session_id = '${session}'" }],
+      "options": { "textMode": "value", "reduceOptions": { "values": false, "fields": "/^story$/", "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 23, "type": "stat", "title": "Session start (IST)", "gridPos": { "x": 12, "y": 29, "w": 4, "h": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT to_char(started_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY HH24:MI') AS t FROM session_metrics WHERE session_id = '${session}'" }],
+      "options": { "textMode": "value", "reduceOptions": { "values": false, "fields": "/^t$/", "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 24, "type": "stat", "title": "Session end (IST)", "gridPos": { "x": 16, "y": 29, "w": 4, "h": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT to_char(ended_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY HH24:MI') AS t FROM session_metrics WHERE session_id = '${session}'" }],
+      "options": { "textMode": "value", "reduceOptions": { "values": false, "fields": "/^t$/", "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 25, "type": "stat", "title": "Final stage", "gridPos": { "x": 20, "y": 29, "w": 4, "h": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT final_stage FROM session_metrics WHERE session_id = '${session}'" }],
+      "options": { "textMode": "value", "reduceOptions": { "values": false, "fields": "/^final_stage$/", "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 26, "type": "stat", "title": "Session overall execution", "gridPos": { "x": 0, "y": 32, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT overall_ms / 60000.0 AS minutes FROM session_metrics WHERE session_id = '${session}'" }],
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1, "color": { "mode": "fixed", "fixedColor": "#0f766e" } }, "overrides": [] }
+    },
+    {
+      "id": 27, "type": "stat", "title": "Manual review time", "gridPos": { "x": 4, "y": 32, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT manual_review_ms / 60000.0 AS minutes FROM session_metrics WHERE session_id = '${session}'" }],
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1 }, "overrides": [] }
+    },
+    {
+      "id": 28, "type": "stat", "title": "No. of sub-agents", "gridPos": { "x": 8, "y": 32, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT subagent_count FROM session_metrics WHERE session_id = '${session}'" }]
+    },
+    {
+      "id": 29, "type": "stat", "title": "Tokens (in / out)", "gridPos": { "x": 12, "y": 32, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT input_tokens AS input, output_tokens AS output FROM session_metrics WHERE session_id = '${session}'" }],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 30, "type": "stat", "title": "AI credits", "gridPos": { "x": 16, "y": 32, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT ai_credits FROM session_metrics WHERE session_id = '${session}'" }],
+      "fieldConfig": { "defaults": { "decimals": 2 }, "overrides": [] }
+    },
+    {
+      "id": 31, "type": "stat", "title": "Tool calls / errors", "gridPos": { "x": 20, "y": 32, "w": 4, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT tool_calls AS calls, tool_errors AS errors FROM session_metrics WHERE session_id = '${session}'" }]
+    },
+    {
+      "id": 32, "type": "bargauge", "title": "Sub-agent execution breakdown (min)", "gridPos": { "x": 0, "y": 36, "w": 12, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT agent_name, duration_ms / 60000.0 AS minutes FROM session_subagents WHERE session_id = '${session}' ORDER BY duration_ms DESC" }],
+      "options": { "orientation": "horizontal", "displayMode": "gradient", "reduceOptions": { "values": true, "fields": "/^minutes$/", "calcs": ["lastNotNull"] }, "namePlacement": "left" },
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1, "min": 0, "color": { "mode": "fixed", "fixedColor": "#0f766e" } }, "overrides": [] }
+    },
+    {
+      "id": 33, "type": "bargauge", "title": "Skills breakdown (min)", "gridPos": { "x": 12, "y": 36, "w": 12, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT skill_name, duration_ms / 60000.0 AS minutes FROM session_skills WHERE session_id = '${session}' ORDER BY duration_ms DESC" }],
+      "options": { "orientation": "horizontal", "displayMode": "gradient", "reduceOptions": { "values": true, "fields": "/^minutes$/", "calcs": ["lastNotNull"] }, "namePlacement": "left" },
+      "fieldConfig": { "defaults": { "unit": "m", "decimals": 1, "min": 0, "color": { "mode": "fixed", "fixedColor": "#b45309" } }, "overrides": [] }
+    },
+    {
+      "id": 34, "type": "table", "title": "Models used", "gridPos": { "x": 0, "y": 44, "w": 24, "h": 6 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-pg" },
+      "targets": [{ "refId": "A", "format": "table", "rawQuery": true, "editorMode": "code", "rawSql": "SELECT model AS \"Model\", calls AS \"Calls\", input_tokens AS \"Input tokens\", output_tokens AS \"Output tokens\" FROM session_models WHERE session_id = '${session}' ORDER BY calls DESC" }]
+    }
+  ]
+}
