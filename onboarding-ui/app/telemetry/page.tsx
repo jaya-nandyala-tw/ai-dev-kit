@@ -44,7 +44,7 @@ function formatDuration(milliseconds: number): string {
 }
 
 // Not a wizard step — like /context, telemetry is ongoing, so it lives as its own page. Cards are
-// re-derived from logs/active and logs/completed on every poll, so new story sessions appear automatically.
+// re-derived from the indexed sessions' ~/.copilot/session-state events on every poll, so new story sessions appear automatically.
 export default function TelemetryPage() {
   const [summary, setSummary] = useState<TelemetrySummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -108,8 +108,8 @@ export default function TelemetryPage() {
         <p className="label-micro mb-2">Telemetry</p>
         <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-3 max-w-2xl">User story sessions.</h1>
         <p className="text-base text-[var(--muted)] max-w-2xl">
-          One card per agent session that worked on a user story, computed from{" "}
-          <code className="mono text-xs">logs/active</code> and <code className="mono text-xs">logs/completed</code>. Refreshes every {REFRESH_MS / 1000}s.
+          One card per agent session that worked on a user story, read from the Copilot CLI&apos;s{" "}
+          <code className="mono text-xs">~/.copilot/session-state</code> for sessions indexed in <code className="mono text-xs">logs/story-sessions.jsonl</code>. Refreshes every {REFRESH_MS / 1000}s.
         </p>
       </div>
 
@@ -163,8 +163,8 @@ export default function TelemetryPage() {
 
       {summary && summary.cards.length === 0 && (
         <div className="panel-flat p-5 text-sm text-[var(--muted)]">
-          No user-story sessions captured yet. Start a session that mentions a ticket key (e.g.{" "}
-          <code className="mono text-xs">PROJ-33</code>) with telemetry enabled.
+          No user-story sessions captured yet. Start a session with <code className="mono text-xs">@story</code> or a ticket key (e.g.{" "}
+          <code className="mono text-xs">PROJ-33</code>) in the prompt, with telemetry enabled.
         </div>
       )}
 
@@ -556,7 +556,7 @@ function NativeMetrics({ otel }: { otel: TelemetryOtel | null }) {
   return (
     <details className="tele-hero">
       <summary className="relative flex cursor-pointer flex-wrap items-center justify-between gap-2 px-5 py-4">
-        <span className="tele-serif text-lg font-bold">CLI native metrics (OTEL)</span>
+        <span className="tele-serif text-lg font-bold">CLI native metrics</span>
         <span className="mono text-xs opacity-90">
           {otel ? `${otel.total_tokens.toLocaleString()} tokens · ${otel.ai_credits} credits` : "Not captured"}
         </span>
@@ -564,7 +564,7 @@ function NativeMetrics({ otel }: { otel: TelemetryOtel | null }) {
       <div className="relative bg-[var(--t-card)] p-5 text-[var(--text)]">
       {!otel ? (
         <p className="text-xs text-[var(--muted)]">
-          Not captured — start the CLI with <span className="mono">scripts/copilot-otel.sh</span> to record tokens, AI credits and tool spans.
+          Not captured — the Copilot CLI recorded no model or tool usage for this session.
         </p>
       ) : (
         <>

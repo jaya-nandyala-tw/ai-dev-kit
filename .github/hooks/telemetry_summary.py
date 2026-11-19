@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Summarise the per-session hook/OTEL logs (logs/active, logs/completed) into one telemetry card per user-story session.
+"""Summarise the Copilot CLI's session-state (~/.copilot/session-state) into one telemetry card per user-story session.
+
+Only sessions in the story index (logs/story-sessions.jsonl, written by log_hook.py) are read. Each session's
+events.jsonl holds the hook invocations and the native usage records the cards are computed from.
 
 Usage:
   python3 .github/hooks/telemetry_summary.py          # human-readable cards
@@ -28,7 +31,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import session_store  # noqa: E402
+import story_sessions  # noqa: E402
+from story_sessions import STORY_KEY_RE, story_keys_in  # noqa: E402,F401
 from log_hook import (  # noqa: E402
     ENV_PATH, LOGS_DIR, TELEMETRY_FLAG, read_env_value, resolve_github_user, telemetry_enabled,
 )
@@ -38,12 +42,6 @@ from log_hook import (  # noqa: E402
 IDLE_TIMEOUT_MS = 30 * 60 * 1000
 SESSION_METRICS_PATH = LOGS_DIR / "session-metrics.json"
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
-STORY_KEY_RE = re.compile(r"\b([A-Za-z]{2,10}[0-9]*-\d+)\b")
-# Hyphenated tokens that look like ticket keys but aren't.
-NON_STORY_PREFIXES = frozenset({
-    "UTF", "SHA", "GPT", "ISO", "PEP", "RFC", "TLS", "SSL", "HTTP", "MD", "ES", "PY", "PYTHON",
-    "NODE", "CLAUDE", "SONNET", "OPUS", "HAIKU", "LLAMA", "STEP", "TASK", "PHASE", "OPTION",
-})
 AGENT_STAGES = {
     "intake": "intake",
     "plan": "planning",
@@ -148,15 +146,6 @@ def infer_stage(events: list[dict]) -> str:
     return stage
 
 
-def story_keys_in(text: str) -> list[str]:
-    keys = []
-    for match in STORY_KEY_RE.finditer(text or ""):
-        key = match.group(1).upper()
-        if key.split("-", 1)[0] not in NON_STORY_PREFIXES and key not in keys:
-            keys.append(key)
-    return keys
-
-
 def event_ms(row: dict) -> int | None:
     ts = (row.get("raw_payload") or {}).get("timestamp")
     if isinstance(ts, (int, float)):
@@ -178,23 +167,14 @@ def mins(ms: int) -> float:
     return round(ms / 60000, 2)
 
 
-def load_rows(*log_paths: Path) -> list[dict]:
-    rows = []
-    for log_path in log_paths:
-        try:
-            lines = log_path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(row, dict) and (ms := event_ms(row)) is not None:
-                row["_ms"] = ms
-                rows.append(row)
-    rows.sort(key=lambda r: r["_ms"])
-    return rows
+def with_times(rows: list[dict]) -> list[dict]:
+    timed = []
+    for row in rows:
+        if (ms := event_ms(row)) is not None:
+            row["_ms"] = ms
+            timed.append(row)
+    timed.sort(key=lambda r: r["_ms"])
+    return timed
 
 
 def prompt_of(row: dict) -> str:
@@ -426,77 +406,6 @@ def summarise_session(session_id: str, events: list[dict], by_session: dict, fal
     }
 
 
-def _span_ms(span: dict) -> float:
-    try:
-        (s0, n0), (s1, n1) = span["startTime"], span["endTime"]
-        return max(0.0, (s1 - s0) * 1000 + (n1 - n0) / 1e6)
-    except (KeyError, TypeError, ValueError):
-        return 0.0
-
-
-def load_otel_sessions(*otel_paths: Path) -> dict[str, dict]:
-    """Aggregate CLI-native OTEL spans per gen_ai.conversation.id."""
-    sessions: dict[str, dict] = {}
-    lines_iter = (
-        line for path in otel_paths if path.exists()
-        for line in path.read_text(encoding="utf-8").splitlines()
-    )
-    for line in lines_iter:
-        try:
-            span = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if span.get("type") != "span":
-            continue
-        attrs = span.get("attributes") or {}
-        sid = attrs.get("gen_ai.conversation.id")
-        if not sid:
-            continue
-        agg = sessions.setdefault(sid, {
-            "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
-            "ai_credits": 0.0, "llm_calls": 0, "llm_duration_ms": 0.0, "tool_calls": 0, "tool_errors": 0,
-            "tool_duration_ms": 0.0, "agent_invocations": 0, "models": {}, "tools": {},
-        })
-        op = attrs.get("gen_ai.operation.name")
-        if op == "chat":
-            model = attrs.get("gen_ai.request.model") or "unknown"
-            m = agg["models"].setdefault(model, {"calls": 0, "input_tokens": 0, "output_tokens": 0})
-            tin, tout = attrs.get("gen_ai.usage.input_tokens") or 0, attrs.get("gen_ai.usage.output_tokens") or 0
-            m["calls"] += 1
-            m["input_tokens"] += tin
-            m["output_tokens"] += tout
-            agg["llm_calls"] += 1
-            agg["input_tokens"] += tin
-            agg["output_tokens"] += tout
-            agg["cache_read_tokens"] += attrs.get("gen_ai.usage.cache_read.input_tokens") or 0
-            agg["cache_write_tokens"] += attrs.get("gen_ai.usage.cache_write.input_tokens") or 0
-            agg["ai_credits"] += (attrs.get("github.copilot.nano_aiu") or 0) / 1e9
-            agg["llm_duration_ms"] += _span_ms(span)
-        elif op == "execute_tool":
-            tool = attrs.get("gen_ai.tool.name") or "unknown"
-            t = agg["tools"].setdefault(tool, {"calls": 0, "errors": 0, "duration_ms": 0.0})
-            failed = (span.get("status") or {}).get("code") == 2 or "error.type" in attrs
-            dur = _span_ms(span)
-            t["calls"] += 1
-            t["errors"] += int(failed)
-            t["duration_ms"] += dur
-            agg["tool_calls"] += 1
-            agg["tool_errors"] += int(failed)
-            agg["tool_duration_ms"] += dur
-        elif op == "invoke_agent":
-            agg["agent_invocations"] += 1
-    for agg in sessions.values():
-        agg["ai_credits"] = round(agg["ai_credits"], 3)
-        agg["llm_duration_ms"] = round(agg["llm_duration_ms"])
-        agg["tool_duration_ms"] = round(agg["tool_duration_ms"])
-        agg["total_tokens"] = agg["input_tokens"] + agg["output_tokens"]
-        for t in agg["tools"].values():
-            t["duration_ms"] = round(t["duration_ms"])
-        agg["models"] = [{"model": k, **v} for k, v in agg["models"].items()]
-        agg["tools"] = [{"tool": k, **v} for k, v in sorted(agg["tools"].items(), key=lambda kv: -kv[1]["calls"])]
-    return sessions
-
-
 def rehome_subagent_rows(rows: list[dict]) -> dict[str, str]:
     """The CLI logs subagentStart/Stop under a throwaway session id; attach them to the root session.
 
@@ -532,24 +441,9 @@ def descendants_by_root(parents: dict[str, str]) -> dict[str, set[str]]:
 
 
 def build_summary(logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH, gh_user=resolve_github_user,
-                  verify_prs: bool = False, otel_path: Path | None = None, now_ms: int | None = None,
-                  only_session: str | None = None) -> dict:
-    if otel_path:
-        otel = load_otel_sessions(otel_path)
-    else:
-        session_store.sync_otel(logs_dir)
-        otel = load_otel_sessions(*session_store.session_files(logs_dir, session_store.OTEL_FILE, only_session))
-    rows = load_rows(*session_store.session_files(logs_dir, session_store.HOOKS_FILE, only_session))
-    subagent_ids = {
-        r["agent_id"] for r in rows
-        if r.get("event") in ("subagentStart", "subagentStop") and r.get("agent_id")
-    }
-    descendants = descendants_by_root(rehome_subagent_rows(rows))
-    by_session: dict[str, list[dict]] = {}
-    for row in rows:
-        if row.get("session_id"):
-            by_session.setdefault(row["session_id"], []).append(row)
-
+                  verify_prs: bool = False, now_ms: int | None = None, only_session: str | None = None,
+                  state_dir: Path | None = None) -> dict:
+    state_dir = state_dir or story_sessions.session_state_dir()
     cached: list = []
 
     def fallback_user():
@@ -558,15 +452,30 @@ def build_summary(logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH, gh_user=
         return cached[0]
 
     cards = []
-    for session_id, events in by_session.items():
+    for session_id, meta in story_sessions.load_index(logs_dir).items():
+        if only_session and session_id != only_session:
+            continue
+        loaded = story_sessions.load_session(session_id, state_dir, meta.get("user_id"), meta.get("ended_at_ms"))
+        if not loaded:
+            continue
+        rows, otel = loaded
+        rows = with_times(rows)
+        subagent_ids = {
+            r["agent_id"] for r in rows
+            if r.get("event") in ("subagentStart", "subagentStop") and r.get("agent_id")
+        }
+        descendants = descendants_by_root(rehome_subagent_rows(rows))
+        by_session: dict[str, list[dict]] = {}
+        for row in rows:
+            if row.get("session_id"):
+                by_session.setdefault(row["session_id"], []).append(row)
         if session_id in subagent_ids:
             continue
-        card = summarise_session(session_id, events, by_session, fallback_user, now_ms, descendants.get(session_id, set()))
+        card = summarise_session(session_id, by_session.get(session_id, []), by_session, fallback_user, now_ms,
+                                 descendants.get(session_id, set()))
         if card:
+            card["otel"] = otel
             cards.append(card)
-    for card in cards:
-        card["otel"] = otel.get(card["session_id"])
-        card["log_state"] = session_store.session_state(logs_dir, card["session_id"])
     cards.sort(key=lambda c: c["session_start_ms"], reverse=True)
     story_keys = {key for card in cards for key in card["story_keys"]}
     completed, pr_error = verify_story_prs(story_keys, ENV_PATH.parent) if verify_prs else ([], None)
@@ -638,10 +547,9 @@ def main() -> int:
     parser.add_argument("--logs-dir", type=Path, default=LOGS_DIR)
     parser.add_argument("--env", type=Path, default=ENV_PATH)
     parser.add_argument("--verify-prs", action="store_true", help="verify story PRs via gh in configured repositories")
-    parser.add_argument("--otel", type=Path, default=None, help="read spans from this single OTEL export file instead of the per-session otel.jsonl files")
     parser.add_argument("--out", type=Path, default=None, help="also write the collective per-session JSON here")
     args = parser.parse_args()
-    summary = build_summary(args.logs_dir, args.env, verify_prs=args.verify_prs, otel_path=args.otel)
+    summary = build_summary(args.logs_dir, args.env, verify_prs=args.verify_prs)
     if args.out:
         write_collective(summary, args.out)
     print(json.dumps(summary, indent=2) if args.json else render_text(summary))

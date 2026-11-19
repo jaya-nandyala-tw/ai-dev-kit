@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Export completed-session metrics to the telemetry API (FastAPI -> Postgres -> Grafana).
 
-Called by log_hook.py on `sessionEnd`, after the session folder has moved to logs/completed/.
-The merged card (hook metrics + native OTEL metrics) is built by telemetry_summary.py, reduced to a
+Called by log_hook.py on `sessionEnd`.
+The card (hook metrics + native usage metrics from the CLI's session-state) is built by telemetry_summary.py, reduced to a
 whitelist of fields, and POSTed to `<TELEMETRY_API_URL>/v1/sessions`.
 
 PII: the GitHub user id is never sent. It is replaced by a salted HMAC pseudonym (`u_<12 hex>`), and
@@ -164,7 +164,7 @@ def flush_outbox(logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH) -> dict:
 
 def _completed_cards(logs_dir: Path, env_path: Path, only_session: str | None = None) -> list[dict]:
     cards = telemetry_summary.build_summary(logs_dir, env_path, only_session=only_session)["cards"]
-    return [card for card in cards if card.get("log_state") == "completed" and card.get("status") == "completed"]
+    return [card for card in cards if card.get("status") == "completed"]
 
 
 def export_sessions(session_ids: list[str] | None, logs_dir: Path = LOGS_DIR, env_path: Path = ENV_PATH) -> dict:

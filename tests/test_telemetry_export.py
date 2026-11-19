@@ -51,30 +51,6 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(payload["subagents"][0]["name"], "implement")
 
 
-class ArchiveTests(unittest.TestCase):
-    def test_old_completed_sessions_are_archived_but_outbox_is_kept(self):
-        import os
-        import time
-        import session_store
-
-        with tempfile.TemporaryDirectory() as tmp:
-            logs = Path(tmp)
-            old, new = logs / "completed" / "old", logs / "completed" / "new"
-            for folder in (old, new):
-                folder.mkdir(parents=True)
-                (folder / "hooks.jsonl").write_text("{}\n")
-            (logs / "outbox").mkdir()
-            (logs / "outbox" / "old.json").write_text("{}")
-            ten_days_ago = time.time() - 10 * 86400
-            os.utime(old / "hooks.jsonl", (ten_days_ago, ten_days_ago))
-
-            self.assertEqual(session_store.archive_completed(logs), ["old"])
-            self.assertFalse(old.exists())
-            self.assertTrue(new.exists())
-            self.assertTrue((logs / "archive" / "old.tar.gz").exists())
-            self.assertTrue((logs / "outbox" / "old.json").exists())
-
-
 class OutboxTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

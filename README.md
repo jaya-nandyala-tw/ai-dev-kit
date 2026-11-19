@@ -138,44 +138,45 @@ excluded outright rather than half-genericized.
 
 ## Hook event telemetry (`HARNESS_TELEMETRY`)
 
-Per-session telemetry for story runs: hook events and the Copilot CLI's native OTEL spans are stored
-per session, merged into one card per user story, and shown on the **Telemetry** page of the
-onboarding UI. Python 3.9+ standard library only (plus `gh` and `copilot` on the PATH); no OTEL SDK
-or collector is needed.
+Per-session telemetry for story runs. The Copilot CLI already records every session (hook invocations,
+tool calls, sub-agents, per-call token usage) in `~/.copilot/session-state/<session-id>/events.jsonl`, so
+nothing is copied into this repo. A hook only keeps an **index** of which sessions are user stories; the
+cards are rebuilt from those sessions' events and shown on the **Telemetry** page of the onboarding UI.
+Python 3.9+ standard library only (plus `gh` on the PATH); no OTEL SDK or collector is needed.
 
 ### Enable and run
 
-1. Copy `.env.example` to `.env` and set `HARNESS_TELEMETRY=1` (`0` or missing disables logging; the
-   flag is read on every event, so no restart is needed).
-2. Start the CLI with `scripts/copilot-otel.sh`. It starts the `story` agent by default (`--agent <name>`
-   overrides it), passes other args through to `copilot`, and, when the flag is `1`, makes the CLI
-   write native OTEL spans to `logs/otel-spool/`.
+1. Copy `.env.example` to `.env` and set `HARNESS_TELEMETRY=1` (`0` or missing stops new sessions from being
+   indexed; the flag is read on every event, so no restart is needed).
+2. Run the CLI as usual (e.g. `copilot --agent story`).
 3. View results with `python3 .github/hooks/telemetry_summary.py` (add `--json` for JSON)
    or the `/telemetry` page (refreshes every 30 seconds).
+4. Optional, once: `python3 .github/hooks/story_sessions.py backfill` indexes this repo's earlier story
+   sessions that are still in `~/.copilot/session-state` (set `COPILOT_HOME` if the CLI home is elsewhere).
 
 ### How capture works
 
-- `.github/hooks/logger.json` registers `.github/hooks/log_hook.py` for `sessionStart`, `sessionEnd`,
-  `userPromptSubmitted`, `agentStop`, `subagentStart`, `subagentStop`, `preToolUse`, `postToolUse` and
-  `postToolUseFailure`. Each event is stamped with the GitHub user (from `gh`) and appended to
-  `logs/active/<session-id>/hooks.jsonl`.
-- Sub-agents log under their own ids; `.github/hooks/session_store.py` records parent links in
-  `logs/.lineage.jsonl` and routes every event and OTEL span to its root session.
-- On `sessionEnd` the session's OTEL spans are flushed and the folder moves to `logs/completed/`. A
-  completed session that receives new events (resumed) moves back to `active/`.
-- OTEL spans are split from the raw spool into each session's `otel.jsonl`, joined by
-  `gen_ai.conversation.id`, whenever a session ends or the summary runs
-  (`python3 .github/hooks/session_store.py sync`).
+- `.github/hooks/logger.json` registers `.github/hooks/log_hook.py` for the session, prompt, agent, sub-agent
+  and tool events. For each event the hook decides whether the session is a **user-story session**: a prompt
+  mentions `@story` or a JIRA-style key (e.g. `PROJ-123`), or the `story` agent runs. The first time it sees one,
+  it appends `{session_id, user_id (from gh), story_keys, first_seen}` to `logs/story-sessions.jsonl`. Other
+  sessions are ignored. On `sessionEnd` it records the end time and exports the session (see below).
+- `.github/hooks/story_sessions.py` reads an indexed session's `events.jsonl`: the `hook.start` events are
+  turned back into the same hook rows (events, agent ids, tool calls, timestamps) the card logic uses, and the
+  `session.usage_record`, `session.usage_checkpoint` and `tool.execution_*` events give tokens, AI credits,
+  models, LLM calls and per-tool calls/failures/latency for the whole session, sub-agents included.
+- Session status, phase and manual-review time are derived from those rows by `telemetry_summary.py`; the
+  collective result is also written to `logs/session-metrics.json`.
 
 ```
-logs/active/<session-id>/{hooks.jsonl,otel.jsonl}      sessions still running
-logs/completed/<session-id>/{hooks.jsonl,otel.jsonl}   moved here when the session ends
-logs/otel-spool/*.jsonl                                raw CLI OTEL export, one file per CLI process
-                                                       (deleted once fully split and idle for 1 hour)
-logs/session-metrics.json                              collective hook + native metrics, keyed by session id
+~/.copilot/session-state/<session-id>/events.jsonl   written by the Copilot CLI (source of every metric)
+logs/story-sessions.jsonl                            index of story sessions (the only thing the hook writes)
+logs/session-metrics.json                            collective card data, keyed by session id
+logs/outbox/                                         undelivered central-store payloads (optional export)
 ```
 
-Hook events with no session id (and no sub-agent link to one) are not logged. `logs/` is gitignored because it holds prompt text.
+An indexed session whose folder was removed from `~/.copilot/session-state` is skipped. `logs/` is
+gitignored because it holds user ids.
 
 ### What each story card shows
 
@@ -200,16 +201,15 @@ Hook events with no session id (and no sub-agent link to one) are not logged. `l
   same agent scope; errors are recorded tool-failure events. Sessions without tool events show
   **Not captured**.
 - **Prompts:** count plus a history popup. Cards can be filtered by user, story and stage.
-- **CLI native metrics (OTEL):** tokens (input/output/cache), AI credits, models, LLM calls and latency,
-  and per-tool calls, failures and latency, or **Not captured** if the session was not started via the
-  launcher.
+- **CLI native metrics:** tokens (input/output/cache), AI credits, models, LLM calls and latency,
+  and per-tool calls, failures and latency, taken from the session's usage events in `events.jsonl`.
 
 Sessions are associated with ticket keys found in prompts; multiple sessions for the same story remain
 separate cards.
 
 ### Central store: FastAPI + Postgres + Grafana (optional)
 
-When a session ends, `.github/hooks/telemetry_export.py` sends the merged hook + OTEL metrics of that
+When a session ends, `.github/hooks/telemetry_export.py` sends the metrics of that
 completed session to the ingest API in `telemetry-service/`, which upserts them into Postgres. Grafana
 reads only that database, so it shows **completed sessions only**, in a layout similar to the UI cards.
 

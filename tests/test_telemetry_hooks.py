@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,7 +19,7 @@ def _load(name):
     return module
 
 
-session_store = _load("session_store")
+story_sessions = _load("story_sessions")
 log_hook = _load("log_hook")
 telemetry_summary = _load("telemetry_summary")
 
@@ -31,9 +32,39 @@ def row(event, offset_secs, session_id=MAIN, **extra):
     return {"event": event, "session_id": session_id, "raw_payload": payload, **extra}
 
 
-def write_logs(logs_dir, rows):
+def iso(ms):
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def hook_event(r):
+    """A `hook.start` event as the Copilot CLI records it in events.jsonl for the hook row `r`."""
+    payload = {**r["raw_payload"], "sessionId": r["session_id"]}
+    for key, source in (("agentId", "agent_id"), ("agentName", "agent_name"), ("toolName", "tool_name")):
+        if r.get(source):
+            payload[key] = r[source]
+    return {"type": "hook.start", "data": {"hookType": r["event"], "input": payload},
+            "timestamp": iso(payload["timestamp"])}
+
+
+def append_events(state_dir, session_id, events):
+    folder = Path(state_dir) / session_id
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "events.jsonl").open("a", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(json.dumps(event) + "\n")
+
+
+def write_logs(logs_dir, rows, state_dir=None):
+    """Lay out `rows` as session-state folders (sub-agent rows go to their root's folder) plus the story index."""
+    state_dir = state_dir or Path(logs_dir).parent / "state"
     for r in rows:
-        session_store.append_event(logs_dir, r)
+        root = MAIN if r.get("agent_id") else r["session_id"]
+        append_events(state_dir, root, [hook_event(r)])
+        if r.get("user_id"):
+            story_sessions.record_story_session(logs_dir, root, r["user_id"], [])
+    for root in {MAIN if r.get("agent_id") else r["session_id"] for r in rows}:
+        story_sessions.record_story_session(logs_dir, root, None, [])
+    return state_dir
 
 
 class TelemetryFlagTests(unittest.TestCase):
@@ -62,34 +93,49 @@ class TelemetryFlagTests(unittest.TestCase):
     def test_missing_env_file_disables(self):
         self.assertFalse(log_hook.telemetry_enabled(self.env))
 
-    def _run_hook(self, flag, event="userPromptSubmitted"):
+    def _run_hook(self, flag, event="userPromptSubmitted", prompt="@story hi", **payload):
         self.env.write_text(f"HARNESS_TELEMETRY={flag}\n")
-        logs_dir = Path(self.tmp.name) / "logs"
-        stdin = json.dumps({"sessionId": "s1", "prompt": "hi"})
+        self.logs_dir = Path(self.tmp.name) / "logs"
+        stdin = json.dumps({"sessionId": "s1", "prompt": prompt, **payload})
         with patch.object(log_hook, "ENV_PATH", self.env), \
-                patch.object(log_hook, "LOGS_DIR", logs_dir), \
+                patch.object(log_hook, "LOGS_DIR", self.logs_dir), \
                 patch.object(log_hook, "resolve_github_user", return_value="octocat"), \
+                patch.object(log_hook, "export_completed_session") as export, \
                 patch.object(sys, "argv", ["log_hook.py", event]), \
                 patch("sys.stdin.read", return_value=stdin):
             with self.assertRaises(SystemExit) as exit_ctx:
                 log_hook.main()
         self.assertEqual(exit_ctx.exception.code, 0)
-        return logs_dir / "active" / "s1" / "hooks.jsonl"
+        self.export = export
+        return story_sessions.load_index(self.logs_dir)
 
-    def test_disabled_flag_writes_nothing(self):
-        self.assertFalse(self._run_hook("0").exists())
+    def test_disabled_flag_indexes_nothing(self):
+        self.assertEqual(self._run_hook("0"), {})
 
-    def test_enabled_flag_appends_event(self):
-        lines = self._run_hook("1").read_text().splitlines()
-        self.assertEqual(len(lines), 1)
-        entry = json.loads(lines[0])
-        self.assertEqual((entry["event"], entry["session_id"]), ("userPromptSubmitted", "s1"))
-        self.assertNotIn("user_id", entry)
+    def test_story_prompt_indexes_session_with_user_and_keys(self):
+        index = self._run_hook("1", prompt="@story implement proj-42")
+        self.assertEqual((index["s1"]["user_id"], index["s1"]["story_keys"]), ("octocat", ["PROJ-42"]))
 
-    def test_session_start_records_gh_user(self):
-        entry = json.loads(self._run_hook("1", "sessionStart").read_text())
-        self.assertEqual(entry["user_id"], "octocat")
-        self.assertTrue(entry["tool_metrics_enabled"])
+    def test_non_story_session_is_not_indexed(self):
+        for prompt in ("hi", "explain gpt-4 and sha-256"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self._run_hook("1", prompt=prompt), {})
+
+    def test_ticket_key_without_story_agent_is_indexed(self):
+        self.assertIn("s1", self._run_hook("1", prompt="please fix proj-42"))
+
+    def test_subagent_prompt_is_indexed_under_the_transcript_session(self):
+        transcript = "/home/u/.copilot/session-state/root-1/events.jsonl"
+        index = self._run_hook("1", prompt="intake PROJ-9", transcriptPath=transcript)
+        self.assertEqual(list(index), ["root-1"])
+
+    def test_session_end_records_end_and_exports_only_indexed_sessions(self):
+        self._run_hook("1", "sessionEnd", prompt="", timestamp=T0)
+        self.export.assert_not_called()
+        self._run_hook("1", "userPromptSubmitted", prompt="@story go")
+        index = self._run_hook("1", "sessionEnd", prompt="", timestamp=T0)
+        self.assertEqual(index["s1"]["ended_at_ms"], T0)
+        self.export.assert_called_once_with("s1")
 
 
 class TelemetrySummaryTests(unittest.TestCase):
@@ -98,13 +144,15 @@ class TelemetrySummaryTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "logs"
         self.env = Path(self.tmp.name) / ".env"
         self.env.write_text("HARNESS_TELEMETRY=1\n")
+        self.state = Path(self.tmp.name) / "state"
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def summarise(self, rows, gh_user=lambda: "gh-fallback", now_ms=None):
-        write_logs(self.log, rows)
-        return telemetry_summary.build_summary(self.log, self.env, gh_user, now_ms=now_ms or T0 + 836_000)
+        write_logs(self.log, rows, self.state)
+        return telemetry_summary.build_summary(self.log, self.env, gh_user, now_ms=now_ms or T0 + 836_000,
+                                               state_dir=self.state)
 
     def story_session(self, end=False):
         rows = [
@@ -249,7 +297,7 @@ class TelemetrySummaryTests(unittest.TestCase):
 
     def test_disabled_flag_reported_and_missing_log_tolerated(self):
         self.env.write_text("HARNESS_TELEMETRY=0\n")
-        summary = telemetry_summary.build_summary(self.log, self.env, lambda: None)
+        summary = telemetry_summary.build_summary(self.log, self.env, lambda: None, state_dir=self.state)
         self.assertEqual((summary["enabled"], summary["flag_value"], summary["cards"]), (False, "0", []))
 
     def test_old_session_without_tool_events_keeps_metrics_unavailable(self):
@@ -341,7 +389,8 @@ class TelemetrySummaryTests(unittest.TestCase):
     def test_verified_pr_overrides_agent_stage(self):
         self.summarise(self.story_session())
         with patch.object(telemetry_summary, "verify_story_prs", return_value=(["PROJ-33"], None)):
-            summary = telemetry_summary.build_summary(self.log, self.env, lambda: "user", verify_prs=True)
+            summary = telemetry_summary.build_summary(self.log, self.env, lambda: "user", verify_prs=True,
+                                                      state_dir=self.state)
         self.assertEqual(summary["cards"][0]["stage"], "pr")
 
     def test_pr_verification_matches_title_and_branch_and_deduplicates(self):
@@ -368,37 +417,32 @@ class TelemetrySummaryTests(unittest.TestCase):
         self.assertEqual(completed, [])
         self.assertIn("Could not verify story PRs", error)
 
-    def test_otel_spans_merge_into_session_card_and_collective_json(self):
-        log = Path(self.tmp.name) / "logs"
-        write_logs(log, [
-            row("sessionStart", 0, payload={"initialPrompt": "work on PROJ-5"}),
-            row("sessionEnd", 60),
+    def test_native_usage_metrics_come_from_session_state_events(self):
+        rows = [row("sessionStart", 0, payload={"initialPrompt": "work on PROJ-5"}), row("sessionEnd", 60)]
+        write_logs(self.log, rows, self.state)
+
+        def usage(model, tin, tout, cache_read):
+            return {"type": "session.usage_record", "data": {"usage": {
+                "model": model, "inputTokens": tin, "outputTokens": tout, "cacheReadTokens": cache_read,
+                "cacheWriteTokens": 0, "duration": 2000}}}
+
+        append_events(self.state, MAIN, [
+            usage("m", 100, 20, 60), usage("m", 50, 10, 0),
+            {"type": "tool.execution_start", "data": {"toolCallId": "t1", "toolName": "bash"}, "timestamp": iso(T0 + 12_000)},
+            {"type": "tool.execution_complete", "data": {"toolCallId": "t1", "success": False}, "timestamp": iso(T0 + 12_500)},
+            {"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 2e9}},
+            {"type": "session.shutdown", "data": {"totalNanoAiu": 3e9}},
         ])
-        spans = [
-            {"type": "span", "name": "chat m", "startTime": [10, 0], "endTime": [12, 0], "status": {"code": 0},
-             "attributes": {"gen_ai.operation.name": "chat", "gen_ai.conversation.id": MAIN,
-                            "gen_ai.request.model": "m", "gen_ai.usage.input_tokens": 100,
-                            "gen_ai.usage.output_tokens": 20, "github.copilot.nano_aiu": 2e9}},
-            {"type": "span", "name": "execute_tool bash", "startTime": [12, 0], "endTime": [12, 500000000],
-             "status": {"code": 2},
-             "attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.conversation.id": MAIN,
-                            "gen_ai.tool.name": "bash"}},
-            {"type": "metric", "name": "ignored"},
-        ]
-        otel = log / "copilot-otel.jsonl"
-        otel.write_text("\n".join(json.dumps(x) for x in spans), encoding="utf-8")
-        env = Path(self.tmp.name) / ".env"
-        env.write_text("HARNESS_TELEMETRY=1\n")
-        summary = telemetry_summary.build_summary(log, env, gh_user=lambda: "u")
+        summary = telemetry_summary.build_summary(self.log, self.env, lambda: "u", state_dir=self.state)
         o = summary["cards"][0]["otel"]
-        self.assertEqual((o["total_tokens"], o["ai_credits"], o["llm_calls"]), (120, 2.0, 1))
+        self.assertEqual((o["total_tokens"], o["cache_read_tokens"], o["ai_credits"], o["llm_calls"]), (180, 60, 3.0, 2))
         self.assertEqual((o["tool_calls"], o["tool_errors"], o["tool_duration_ms"]), (1, 1, 500))
+        self.assertEqual(o["models"], [{"model": "m", "calls": 2, "input_tokens": 150, "output_tokens": 30}])
         out = Path(self.tmp.name) / "session-metrics.json"
         telemetry_summary.write_collective(summary, out)
-        self.assertEqual(json.loads(out.read_text())["sessions"][MAIN]["otel"]["total_tokens"], 120)
+        self.assertEqual(json.loads(out.read_text())["sessions"][MAIN]["otel"]["total_tokens"], 180)
 
     def test_subagent_events_logged_under_throwaway_session_do_not_create_second_card(self):
-        log = Path(self.tmp.name) / "logs"
         rows = [
             row("sessionStart", 0, payload={"initialPrompt": "implement PROJ-5"}),
             row("preToolUse", 1, session_id="mid", agent_id="mid", payload={"parentAgentId": MAIN}),
@@ -409,16 +453,39 @@ class TelemetrySummaryTests(unittest.TestCase):
             row("subagentStop", 5, session_id="throwaway", agent_id="sub", agent_name="intake",
                 payload={"parentAgentId": "mid"}),
         ]
-        write_logs(log, rows)
-        summary = telemetry_summary.build_summary(log, Path(self.tmp.name) / ".env", gh_user=lambda: "u")
+        summary = self.summarise(rows, gh_user=lambda: "u")
         self.assertEqual([c["session_id"] for c in summary["cards"]], [MAIN])
         self.assertEqual(summary["cards"][0]["subagent_breakdown"][0]["agent_name"], "intake")
 
-    def test_card_without_otel_data_is_null(self):
-        log = Path(self.tmp.name) / "logs"
-        write_logs(log, [row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"})])
-        summary = telemetry_summary.build_summary(log, Path(self.tmp.name) / ".env", gh_user=lambda: "u")
-        self.assertIsNone(summary["cards"][0]["otel"])
+    def test_card_without_usage_events_has_null_native_metrics(self):
+        card = self.summarise([row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"})])["cards"][0]
+        self.assertIsNone(card["otel"])
+
+    def test_only_indexed_sessions_are_summarised(self):
+        rows = [row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"})]
+        state = write_logs(self.log, rows, self.state)
+        append_events(state, "unindexed", [hook_event(row("sessionStart", 0, session_id="unindexed",
+                                                          payload={"initialPrompt": "PROJ-6"}))])
+        cards = telemetry_summary.build_summary(self.log, self.env, lambda: "u", state_dir=state)["cards"]
+        self.assertEqual([c["session_id"] for c in cards], [MAIN])
+
+    def test_indexed_session_missing_from_session_state_is_skipped(self):
+        story_sessions.record_story_session(self.log, "gone", None, ["PROJ-1"])
+        self.assertEqual(telemetry_summary.build_summary(self.log, self.env, lambda: "u", state_dir=self.state)["cards"], [])
+
+    def test_session_end_marker_completes_session_before_cli_flushes_it(self):
+        rows = [row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"}), row("agentStop", 30)]
+        write_logs(self.log, rows, self.state)
+        story_sessions.record_session_end(self.log, MAIN, T0 + 31_000)
+        card = telemetry_summary.build_summary(self.log, self.env, lambda: "u", now_ms=T0 + 40_000, state_dir=self.state)["cards"][0]
+        self.assertEqual(card["status"], "completed")
+
+    def test_end_marker_before_later_activity_means_session_was_resumed(self):
+        rows = [row("sessionStart", 0, payload={"initialPrompt": "PROJ-5"}), row("agentStop", 600)]
+        write_logs(self.log, rows, self.state)
+        story_sessions.record_session_end(self.log, MAIN, T0 + 30_000)
+        card = telemetry_summary.build_summary(self.log, self.env, lambda: "u", now_ms=T0 + 601_000, state_dir=self.state)["cards"][0]
+        self.assertEqual(card["status"], "in-progress")
 
 
 class SkillBreakdownTests(unittest.TestCase):
@@ -437,93 +504,48 @@ class SkillBreakdownTests(unittest.TestCase):
         self.assertEqual(result["code-review"]["duration_ms"], 3000)
 
 
-class SessionStoreTests(unittest.TestCase):
+class StorySessionsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.logs = Path(self.tmp.name) / "logs"
+        self.state = Path(self.tmp.name) / "state"
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def entry(self, event, session_id, agent_id=None, parent=None, **extra):
-        payload = {"timestamp": T0}
-        if parent:
-            payload["parentAgentId"] = parent
-        return {"event": event, "session_id": session_id, "agent_id": agent_id, "raw_payload": payload, **extra}
+    def test_story_detection(self):
+        entry = lambda **p: story_sessions.build_entry("userPromptSubmitted", p)  # noqa: E731
+        self.assertTrue(story_sessions.is_story_entry(entry(prompt="@Story build search")))
+        self.assertTrue(story_sessions.is_story_entry(entry(initialPrompt="fix proj-42")))
+        self.assertTrue(story_sessions.is_story_entry(story_sessions.build_entry("subagentStart", {"agentName": "story"})))
+        self.assertFalse(story_sessions.is_story_entry(entry(prompt="use utf-8, sha-1 and gpt-4")))
+        self.assertFalse(story_sessions.is_story_entry(entry(prompt="email me@story.com")))
 
-    def test_subagent_events_land_in_root_session_dir_and_session_end_moves_it(self):
-        store = session_store
-        store.append_event(self.logs, self.entry("sessionStart", "root"))
-        store.append_event(self.logs, self.entry("preToolUse", "mid", "mid", parent="root"))
-        store.append_event(self.logs, self.entry("subagentStart", "throwaway", "sub", parent="mid"))
-        self.assertEqual([p.parent.name for p in store.session_files(self.logs, "hooks.jsonl")], ["root"])
-        self.assertEqual(len((self.logs / "active" / "root" / "hooks.jsonl").read_text().splitlines()), 3)
-        self.assertFalse((self.logs / "active" / "throwaway").exists())
+    def test_index_merges_updates_per_session(self):
+        story_sessions.record_story_session(self.logs, "a", "octocat", ["PROJ-1"])
+        story_sessions.record_story_session(self.logs, "b", None, [])
+        story_sessions.record_session_end(self.logs, "a", 5)
+        index = story_sessions.load_index(self.logs)
+        self.assertEqual(list(index), ["a", "b"])
+        self.assertEqual((index["a"]["user_id"], index["a"]["ended_at_ms"]), ("octocat", 5))
 
-        store.append_event(self.logs, self.entry("sessionEnd", "root"))
-        store.complete_session(self.logs, "root")
-        self.assertFalse((self.logs / "active" / "root").exists())
-        self.assertTrue((self.logs / "completed" / "root" / "hooks.jsonl").exists())
-        self.assertEqual(store.session_state(self.logs, "root"), "completed")
+    def test_batched_pre_tool_use_is_split_into_one_row_per_call(self):
+        batch = {"type": "hook.start", "timestamp": iso(T0), "data": {"hookType": "preToolUse", "input": {
+            "sessionId": "root", "toolCalls": [
+                {"id": "c1", "name": "skill", "args": {"skill": "plan-story"}}, {"id": "c2", "name": "bash", "args": {}}]}}}
+        rows = story_sessions.hook_rows([batch], "root")
+        self.assertEqual([(r["event"], r["tool_name"]) for r in rows], [("preToolUse", "skill"), ("preToolUse", "bash")])
+        self.assertEqual(rows[0]["raw_payload"]["toolArgs"], {"skill": "plan-story"})
 
-    def test_new_event_reopens_completed_session(self):
-        store = session_store
-        store.append_event(self.logs, self.entry("sessionStart", "root"))
-        store.complete_session(self.logs, "root")
-        store.append_event(self.logs, self.entry("userPromptSubmitted", "root"))
-        self.assertEqual(store.session_state(self.logs, "root"), "active")
-        self.assertFalse((self.logs / "completed" / "root").exists())
-
-    def test_events_without_any_id_are_not_logged(self):
-        store = session_store
-        self.assertIsNone(store.append_event(self.logs, self.entry("sessionEnd", None)))
-        self.assertIsNone(store.append_event(self.logs, self.entry("userPromptSubmitted", None)))
-        self.assertEqual(store.session_files(self.logs, "hooks.jsonl"), [])
-        self.assertFalse((self.logs / "active" / "_unassigned").exists())
-
-    def test_otel_spool_is_split_by_session_incrementally(self):
-        store = session_store
-        store.append_event(self.logs, self.entry("subagentStart", "x", "sub", parent="root"))
-        spool = self.logs / "otel-spool"
-        spool.mkdir(parents=True)
-
-        def span(cid):
-            return json.dumps({"type": "span", "attributes": {"gen_ai.conversation.id": cid}})
-
-        (spool / "a.jsonl").write_text("\n".join([span("root"), span("sub"), json.dumps({"type": "metric"}), span("other")]) + "\n" + span("root"))
-        self.assertEqual(store.sync_otel(self.logs), 3)  # partial trailing line is held back
-        with (spool / "a.jsonl").open("a") as handle:
-            handle.write("\n")
-        self.assertEqual(store.sync_otel(self.logs), 1)
-        self.assertEqual(store.sync_otel(self.logs), 0)  # idempotent
-        self.assertEqual(len((self.logs / "active" / "root" / "otel.jsonl").read_text().splitlines()), 3)
-        self.assertEqual(len((self.logs / "active" / "other" / "otel.jsonl").read_text().splitlines()), 1)
-
-    def test_consumed_idle_spool_file_is_deleted_but_live_one_is_kept(self):
-        import os, time
-        spool = self.logs / "otel-spool"
-        spool.mkdir(parents=True)
-        line = json.dumps({"type": "span", "attributes": {"gen_ai.conversation.id": "root"}}) + "\n"
-        old, live = spool / "old.jsonl", spool / "live.jsonl"
-        for path in (old, live):
-            path.write_text(line)
-        stale = time.time() - session_store.SPOOL_RETENTION_SECONDS - 60
-        os.utime(old, (stale, stale))
-        self.assertEqual(session_store.sync_otel(self.logs), 2)
-        self.assertFalse(old.exists())
-        self.assertTrue(live.exists())
-        self.assertEqual(len((self.logs / "active" / "root" / "otel.jsonl").read_text().splitlines()), 2)
-
-    def test_summary_reads_active_and_completed_sessions(self):
-        store = session_store
-        env = Path(self.tmp.name) / ".env"
-        env.write_text("HARNESS_TELEMETRY=1\n")
-        for sid, done in (("s-done", True), ("s-live", False)):
-            store.append_event(self.logs, row("sessionStart", 0, session_id=sid, payload={"initialPrompt": "PROJ-1"}))
-            if done:
-                store.complete_session(self.logs, sid)
-        cards = telemetry_summary.build_summary(self.logs, env, lambda: "u", now_ms=T0 + 1000)["cards"]
-        self.assertEqual({c["session_id"]: c["log_state"] for c in cards}, {"s-done": "completed", "s-live": "active"})
+    def test_backfill_indexes_story_sessions_of_this_repo_only(self):
+        repo = Path(self.tmp.name) / "repo"
+        for sid, git_root, prompt in (("mine", repo, "@story go"), ("other-repo", Path(self.tmp.name) / "x", "@story go"),
+                                      ("not-story", repo, "hello")):
+            append_events(self.state, sid, [hook_event(row("userPromptSubmitted", 0, session_id=sid, payload={"prompt": prompt}))])
+            (self.state / sid / "workspace.yaml").write_text(f"id: {sid}\ngit_root: {git_root}\n")
+        repo.mkdir()
+        self.assertEqual(story_sessions.backfill(self.logs, self.state, repo), ["mine"])
+        self.assertEqual(story_sessions.backfill(self.logs, self.state, repo), [])
 
 
 if __name__ == "__main__":

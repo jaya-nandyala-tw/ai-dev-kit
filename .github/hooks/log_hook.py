@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-from datetime import datetime, timezone
 import json
 import os
+import time
 from pathlib import Path
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import session_store  # noqa: E402
+import story_sessions  # noqa: E402
+from story_sessions import get_first  # noqa: E402,F401
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = PROJECT_ROOT / ".env"
@@ -16,21 +17,13 @@ TELEMETRY_FLAG = "HARNESS_TELEMETRY"
 
 
 def export_completed_session(session_id: str) -> None:
-  """Send the finished session's merged metrics to the telemetry API (no-op unless configured).
+  """Send the finished session's metrics to the telemetry API (no-op unless configured).
   Never lets an export problem break the hook; undelivered payloads wait in logs/outbox/."""
   try:
     import telemetry_export  # imported lazily: it imports this module
     telemetry_export.export_session(session_id, LOGS_DIR, ENV_PATH)
   except Exception as error:  # noqa: BLE001
     print(f"telemetry export skipped: {error}", file=sys.stderr)
-
-
-def archive_old_sessions() -> None:
-  """Compress completed sessions older than the retention window; never breaks the hook."""
-  try:
-    session_store.archive_completed(LOGS_DIR)
-  except Exception as error:  # noqa: BLE001
-    print(f"telemetry archive skipped: {error}", file=sys.stderr)
 
 
 def read_env_value(key: str, env_path=None):
@@ -78,14 +71,6 @@ def resolve_github_user():
   return None
 
 
-def get_first(payload: dict, *keys, default=None):
-  """Return the first non-None value matching any of the provided key spellings."""
-  for key in keys:
-    if payload.get(key) is not None:
-      return payload[key]
-  return default
-
-
 def main():
   # Fallback event name from CLI argument if not present in the JSON payload
   cli_event = sys.argv[1] if len(sys.argv) > 1 else None
@@ -102,34 +87,22 @@ def main():
     payload = {"raw": payload}
 
   event = get_first(payload, "hookEventName", "hook_event_name", default=cli_event)
+  entry = story_sessions.build_entry(event, payload, default_cwd=os.getcwd())
+  root = story_sessions.root_session_id(entry)
+  if not root:
+    sys.exit(0)
 
-  # Extract normalized identifiers (handles both camelCase and snake_case)
-  log_entry = {
-      "logged_at": datetime.now(timezone.utc).isoformat(),
-      "event": event,
-      "session_id": get_first(payload, "sessionId", "session_id"),
-      "agent_id": get_first(
-          payload, "agentId", "agent_id", "subagentId", "subagent_id"
-      ),
-      "agent_name": get_first(
-          payload, "agentName", "agent_name", "subagentName", "subagent_name"
-      ),
-      "tool_name": get_first(payload, "toolName", "tool_name"),
-      "tool_use_id": get_first(payload, "toolUseId", "tool_use_id"),
-      "cwd": get_first(payload, "cwd", default=os.getcwd()),
-      "transcript_path": get_first(payload, "transcriptPath", "transcript_path"),
-      "raw_payload": payload,
-  }
-  if event == "sessionStart":
-    log_entry["user_id"] = resolve_github_user()
-    log_entry["tool_metrics_enabled"] = True
+  # The CLI already records every session in ~/.copilot/session-state; only remember which ones are user stories.
+  if root not in story_sessions.load_index(LOGS_DIR):
+    if not story_sessions.is_story_entry(entry):
+      sys.exit(0)
+    story_sessions.record_story_session(LOGS_DIR, root, resolve_github_user(), story_sessions.story_keys_of(entry))
 
-  # Per-session logs: logs/active/<session-id>/hooks.jsonl, moved to logs/completed/ on sessionEnd.
-  root = session_store.append_event(LOGS_DIR, log_entry)
-  if root and event == "sessionEnd":
-    session_store.complete_session(LOGS_DIR, root)
+  if event == "sessionEnd":
+    ended_at = payload.get("timestamp")
+    story_sessions.record_session_end(
+        LOGS_DIR, root, int(ended_at) if isinstance(ended_at, (int, float)) else int(time.time() * 1000))
     export_completed_session(root)
-    archive_old_sessions()
 
   sys.exit(0)
 

@@ -42,11 +42,7 @@ Thumbs.db
 *.log
 logs.txt
 logs/sessions/
-logs/active/
-logs/completed/
-logs/otel-spool/
 logs/outbox/
-logs/archive/
 logs/.*
 logs/*.jsonl
 logs/*.json
