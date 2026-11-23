@@ -38,6 +38,13 @@ from log_hook import (  # noqa: E402
 IDLE_TIMEOUT_MS = 30 * 60 * 1000
 COPILOT_SESSION_LOG_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 SESSION_METRICS_PATH = LOGS_DIR / "session-metrics.json"
+COPILOT_SUBAGENT_NAMES = {
+    "intake": "intake",
+    "implement": "implement",
+    "implementation": "implement",
+    "verify": "verify",
+    "git": "git",
+}
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 STORY_KEY_RE = re.compile(r"\b([A-Za-z]{2,10}[0-9]*-\d+)\b")
 # Hyphenated tokens that look like ticket keys but aren't.
@@ -643,7 +650,8 @@ def load_copilot_session_cards(state_dir: Path, repo_root: Path, existing_cards:
         times: list[int] = []
         usage_by_model: dict[str, dict] = {}
         usage_ids: set[str] = set()
-        selected_agents: Counter = Counter()
+        started_agents: dict[str, dict] = {}
+        subagent_execution_observed = False
         shutdown_snapshot = None
         tools: dict[str, dict] = {}
         tool_starts: dict[str, tuple[str, int]] = {}
@@ -679,10 +687,22 @@ def load_copilot_session_cards(state_dir: Path, repo_root: Path, existing_cards:
                     content = data.get("content")
                     if isinstance(content, str) and content.strip() and event_ms_value is not None:
                         prompts.append({"_ms": event_ms_value, "prompt": content.strip()})
-                elif event_type == "subagent.selected":
-                    agent_name = data.get("agentDisplayName")
-                    if isinstance(agent_name, str) and agent_name.strip():
-                        selected_agents[agent_name.strip()] += 1
+                elif event_type == "subagent.started":
+                    subagent_execution_observed = True
+                    tool_call_id = data.get("toolCallId")
+                    agent_name = data.get("agentName") or data.get("agentDisplayName")
+                    if tool_call_id and isinstance(agent_name, str) and agent_name.strip():
+                        started_agents.setdefault(tool_call_id, {
+                            "agent_name": agent_name.strip(),
+                            "parent_id": data.get("parentId") or data.get("parent_id"),
+                            "duration_ms": 0,
+                        })
+                elif event_type == "subagent.completed":
+                    tool_call_id = data.get("toolCallId")
+                    started_agent = started_agents.get(tool_call_id)
+                    duration_ms = data.get("durationMs")
+                    if started_agent and isinstance(duration_ms, (int, float)):
+                        started_agent["duration_ms"] = max(0, duration_ms)
                 elif event_type == "session.usage_record":
                     usage = data.get("usage")
                     if not isinstance(usage, dict):
@@ -784,9 +804,20 @@ def load_copilot_session_cards(state_dir: Path, repo_root: Path, existing_cards:
             {key: model[key] for key in ("model", "calls", "input_tokens", "output_tokens")}
             for model in usage_by_model.values()
         ]
+        executed_agents: "OrderedDict[str, dict]" = OrderedDict()
+        for agent in started_agents.values():
+            agent_name = COPILOT_SUBAGENT_NAMES.get(agent["agent_name"].casefold())
+            if not agent_name:
+                continue
+            entry = executed_agents.setdefault(agent_name, {
+                "agent_name": agent_name, "runs": 0, "duration_ms": 0,
+            })
+            entry["runs"] += 1
+            entry["duration_ms"] += agent["duration_ms"]
         subagent_breakdown = [
-            {"agent_name": name, "runs": runs, "duration_mins": 0, "duration_ms": 0}
-            for name, runs in selected_agents.items()
+            {"agent_name": agent["agent_name"], "runs": agent["runs"],
+             "duration_mins": mins(agent["duration_ms"]), "duration_ms": agent["duration_ms"]}
+            for agent in executed_agents.values()
         ]
         active_ms = active_between(start_ms, last_event_ms, times)
         copilot_card = {
@@ -852,19 +883,9 @@ def load_copilot_session_cards(state_dir: Path, repo_root: Path, existing_cards:
                     copilot_metrics["ai_credits"] = existing_metrics.get("ai_credits")
                 existing_card["otel"] = copilot_metrics
 
-            existing_breakdown = existing_card.get("subagent_breakdown", [])
-            for observed in subagent_breakdown:
-                matched = next(
-                    (agent for agent in existing_breakdown
-                     if agent["agent_name"].casefold() == observed["agent_name"].casefold()),
-                    None,
-                )
-                if matched:
-                    matched["runs"] = max(matched["runs"], observed["runs"])
-                else:
-                    existing_breakdown.append(observed)
-            existing_card["subagent_breakdown"] = existing_breakdown
-            existing_card["subagent_count"] = len(existing_breakdown)
+            if subagent_execution_observed:
+                existing_card["subagent_breakdown"] = subagent_breakdown
+                existing_card["subagent_count"] = len(subagent_breakdown)
     return cards
 
 

@@ -619,10 +619,88 @@ class TelemetrySummaryTests(unittest.TestCase):
         self.assertEqual(card["source"], "hook-events")
         self.assertEqual(card["otel"]["total_tokens"], 48)
         self.assertEqual(card["otel"]["ai_credits"], 2.0)
-        git_agent = next(agent for agent in card["subagent_breakdown"] if agent["agent_name"] == "git")
-        self.assertEqual(git_agent["runs"], 2)
-        self.assertEqual(git_agent["duration_ms"], 0)
-        self.assertEqual(card["subagent_count"], 3)
+        self.assertEqual(
+            [agent["agent_name"] for agent in card["subagent_breakdown"]],
+            ["intake", "verify"],
+        )
+        self.assertEqual(card["subagent_count"], 2)
+
+    def test_copilot_chat_counts_only_started_story_workflow_agents(self):
+        state = Path(self.tmp.name) / "copilot-state"
+        event_dir = state / MAIN
+        event_dir.mkdir(parents=True)
+
+        def ev(event_type, offset, data):
+            timestamp = datetime.fromtimestamp((T0 + offset * 1000) / 1000, timezone.utc).isoformat()
+            return json.dumps({"type": event_type, "timestamp": timestamp, "data": data})
+
+        events = [
+            ev("session.start", 0, {
+                "sessionId": MAIN,
+                "context": {"cwd": self.tmp.name, "branch": "feature/PROJ-34"},
+            }),
+            ev("subagent.selected", 1, {"agentDisplayName": "story"}),
+            ev("subagent.selected", 2, {"agentDisplayName": "intake"}),
+            ev("subagent.started", 3, {
+                "toolCallId": "story-call",
+                "agentName": "story",
+                "agentType": "story",
+            }),
+            ev("subagent.started", 4, {
+                "toolCallId": "intake-call",
+                "agentName": "intake",
+                "parentId": "story-agent-id",
+            }),
+            ev("subagent.started", 5, {
+                "toolCallId": "task-call",
+                "agentName": "task",
+                "parentId": "story-agent-id",
+            }),
+            ev("subagent.started", 6, {
+                "toolCallId": "implement-call",
+                "agentName": "Implementation",
+                "parentId": "story-agent-id",
+            }),
+            ev("subagent.started", 7, {
+                "toolCallId": "verify-call",
+                "agentName": "verify",
+                "parentId": "story-agent-id",
+            }),
+            ev("subagent.started", 8, {
+                "toolCallId": "git-call",
+                "agentName": "git",
+                "parentId": "story-agent-id",
+            }),
+            ev("subagent.completed", 10, {
+                "toolCallId": "story-call",
+                "agentName": "story",
+                "durationMs": 7000,
+            }),
+            ev("subagent.completed", 11, {
+                "toolCallId": "implement-call",
+                "agentName": "Implementation",
+                "durationMs": 2000,
+            }),
+        ]
+        (event_dir / "events.jsonl").write_text("\n".join(events) + "\n", encoding="utf-8")
+        write_logs(self.log, self.story_session())
+
+        summary = telemetry_summary.build_summary(
+            self.log,
+            self.env,
+            gh_user=lambda: "octocat",
+            now_ms=T0 + 15_000,
+            copilot_state_dir=state,
+        )
+
+        card = summary["cards"][0]
+        self.assertEqual(card["subagent_count"], 4)
+        self.assertEqual(card["subagent_breakdown"], [
+            {"agent_name": "intake", "runs": 1, "duration_mins": 0, "duration_ms": 0},
+            {"agent_name": "implement", "runs": 1, "duration_mins": 0.03, "duration_ms": 2000},
+            {"agent_name": "verify", "runs": 1, "duration_mins": 0, "duration_ms": 0},
+            {"agent_name": "git", "runs": 1, "duration_mins": 0, "duration_ms": 0},
+        ])
 
     def test_copilot_chat_session_import_respects_disabled_telemetry_flag(self):
         state = Path(self.tmp.name) / "copilot-state"
